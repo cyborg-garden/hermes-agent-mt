@@ -223,3 +223,38 @@ async def test_debounced_text_keeps_the_shortest_timer(monkeypatch):
     state.cancel_timer()
     assert state.event.text == "one\ntwo"
     assert state.event.metadata["signal"]["expires_in_seconds"] == 60
+
+
+# --------------------------------------------- native admission keeps the facts
+
+@pytest.mark.asyncio
+async def test_signal_retention_facts_cross_native_admission(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from gateway.config import GatewayConfig, Platform
+    from gateway.run import GatewayRunner
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_envelope import restore_native, snapshot_native
+    from hermes_state_runtime import RuntimeStoreError
+
+    monkeypatch.setenv("SIGNAL_ALLOWED_USERS", SENDER)
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+    adapter = _adapter(monkeypatch)
+    runner.adapters = {Platform.SIGNAL: adapter}
+    authority = await initialize_session_authority(runner, profile_id="default", instance_id="codec")
+    try:
+        event = MessageEvent(text="hello", message_id="s1",
+                             source=adapter.build_source(chat_id=SENDER, user_id=SENDER, chat_type="dm"))
+        facts = {"expires_in_seconds": 3600, "timestamp_ms": TS, "attachment_ids": ["fakeAttachment001"]}
+        for kept in (facts, {**facts, "expires_in_seconds": None}, {"expires_in_seconds": 0}):
+            restored = restore_native(snapshot_native(runner, replace(event, metadata={"signal": kept})))
+            assert restored.metadata == {"signal": kept}
+        refused = [{"signal": {**facts, "text": "hello"}}, {"signal": facts, "arbitrary": 1}, {"signal": "x"},
+                   {"signal": {"expires_in_seconds": True}}, {"signal": {"expires_in_seconds": -1}},
+                   {"signal": {"attachment_ids": ["a", 1]}}, {"signal": {"attachment_ids": ["x" * 129]}},
+                   {"whatsapp_from_owner": True}]
+        for metadata in refused:
+            with pytest.raises(RuntimeStoreError, match="invalid_params"):
+                snapshot_native(runner, replace(event, metadata=metadata))
+    finally:
+        authority.db.close()
