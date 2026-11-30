@@ -400,17 +400,20 @@ class Retention:
         this is a hash of the content. It does not use the inode, device or
         times: those change when a file is touched, restored from a backup, or
         its volume is mounted again, and none of that makes it another file.
+
+        Raises OSError when a file is there but can't be read. That is not the
+        same as "replaced": the caller must keep its row and try again later.
         """
+        if os.path.islink(path) or not os.path.isfile(path):
+            return None
+        digest = hashlib.sha256()
         try:
-            if os.path.islink(path) or not os.path.isfile(path):
-                return None
-            digest = hashlib.sha256()
             with open(path, "rb") as fh:
                 for block in iter(lambda: fh.read(1 << 20), b""):
                     digest.update(block)
-            return "sha256:" + digest.hexdigest()
-        except OSError:
-            return None
+        except FileNotFoundError:
+            return None  # removed while we looked
+        return "sha256:" + digest.hexdigest()
 
     def _file_tx(self, work: Callable[[sqlite3.Connection], bool]) -> bool:
         conn = self._ledger()
@@ -520,25 +523,51 @@ class Retention:
 
         A row whose file has since been replaced or removed is out of date: it
         is dropped here, so a later edit can't adopt whatever is at the path now.
+        A file that can't be read right now still counts as tracked.
         """
         path = str(path)
-        now_ident = self.file_ident(path)
+        conn = self._ledger()
+        try:
+            rows = conn.execute("SELECT id, ident FROM files WHERE path=?", (path,)).fetchall()
+        finally:
+            conn.close()
+        if not rows:
+            return False  # the usual case: nothing to hash, nothing to lock
+        if all(ident is None for _, ident in rows):
+            return True
+        try:
+            now_ident = self.file_ident(path)
+        except OSError:
+            return True
+        stale = [fid for fid, ident in rows if ident is not None and ident != now_ident]
+        if stale:
+            def work(conn: sqlite3.Connection) -> bool:
+                conn.executemany("DELETE FROM files WHERE id=?", [(fid,) for fid in stale])
+                return True
+
+            self._file_tx(work)
+            logger.info("disappearing: a written file was replaced by something else; no longer tracking it")
+        return len(stale) < len(rows)
+
+    def forget_file(self, path: str, written_only: bool = False) -> None:
+        """Stop tracking ``path``, whatever is there.
+
+        ``written_only`` keeps an inbound attachment's row: that file is the
+        chat's whoever edits it.
+        """
+        sql = "DELETE FROM files WHERE path=?" + (" AND ident IS NOT NULL" if written_only else "")
+        conn = self._ledger()
+        try:
+            if conn.execute("SELECT 1 FROM files WHERE path=? LIMIT 1", (str(path),)).fetchone() is None:
+                return  # the usual case: no write lock taken
+        finally:
+            conn.close()
 
         def work(conn: sqlite3.Connection) -> bool:
-            live = False
-            for fid, ident in conn.execute("SELECT id, ident FROM files WHERE path=?", (path,)).fetchall():
-                if ident is None or ident == now_ident:
-                    live = True
-                else:
-                    conn.execute("DELETE FROM files WHERE id=?", (fid,))
-                    logger.info("disappearing: a written file was replaced by something else; no longer tracking it")
-            return live
+            conn.execute(sql, (str(path),))
+            return True
 
-        return self._file_tx(work)
-
-    def release_file(self, path: str) -> None:
-        """Stop tracking ``path`` if the file there is no longer the one we recorded."""
-        self.tracks_file(path)
+        self._file_tx(work)
 
     # ------------------------------------------------------------------ state.db
 
@@ -794,13 +823,19 @@ class Retention:
                 # A file the agent wrote is only deleted while it is still that
                 # file. If the path was removed and made again, or overwritten
                 # by another chat, what is there now isn't ours: forget the row.
-                if ident is not None and self.file_ident(path) != ident:
-                    conn.execute("DELETE FROM files WHERE id=?", (fid,))
-                    if os.path.lexists(path):
-                        logger.info(
-                            "disappearing: a written file was changed by something else; left in place"
-                        )
-                    continue
+                if ident is not None:
+                    try:
+                        same = self.file_ident(path) == ident
+                    except OSError:
+                        result.failures += 1  # can't read it now; keep the row and retry
+                        continue
+                    if not same:
+                        conn.execute("DELETE FROM files WHERE id=?", (fid,))
+                        if os.path.lexists(path):
+                            logger.info(
+                                "disappearing: a written file was changed by something else; left in place"
+                            )
+                        continue
                 try:
                     Path(path).unlink(missing_ok=True)
                 except OSError:

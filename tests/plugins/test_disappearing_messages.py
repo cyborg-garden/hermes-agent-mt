@@ -1056,7 +1056,7 @@ def test_an_ordinary_chat_replacing_the_whole_file_keeps_its_copy(plugin, env, t
     assert f.exists()
 
 
-def test_an_ordinary_chat_editing_part_of_the_file_does_not_save_it(plugin, env, tmp_path):
+def test_an_ordinary_chat_editing_the_file_makes_it_its_own(plugin, env, tmp_path):
     _session(env, "s1")
     _session(env, "s2", chat_id=OTHER)
     plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
@@ -1066,7 +1066,20 @@ def test_an_ordinary_chat_editing_part_of_the_file_does_not_save_it(plugin, env,
     plugin._on_pre_tool_call(tool_name="patch", args=args, session_id="s2", tool_call_id="c2")
     f.unlink()
     f.write_text("still mostly the disappearing chat's words")
-    plugin._on_post_tool_call(tool_name="patch", args=args, session_id="s2", tool_call_id="c2", result="{}")
+    plugin._on_post_tool_call(tool_name="patch", args=args, session_id="s2", tool_call_id="c2", status="ok")
+    assert _at(env, T0 + 10 ** 6).files_deleted == 0
+    assert f.exists()
+
+
+def test_an_ordinary_chats_failed_write_leaves_the_file_on_the_timer(plugin, env, tmp_path):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "notes.md"
+    _write(plugin, f)
+    args = {"path": str(f), "old_string": "not there", "new_string": "b"}
+    plugin._on_pre_tool_call(tool_name="patch", args=args, session_id="s2", tool_call_id="c2")
+    plugin._on_post_tool_call(tool_name="patch", args=args, session_id="s2", tool_call_id="c2", status="error")
     assert _at(env, T0 + 120).files_deleted == 1
     assert not f.exists()
 
@@ -1173,10 +1186,10 @@ def test_real_rewrites_and_edits_stay_deletable(real, plugin, env, tmp_path):
     i1 = os.stat(f).st_ino
     real("write_file", {"path": str(f), "content": "one two three four\n"}, "s1")
     i2 = os.stat(f).st_ino
-    out = real("patch", {"path": str(f), "old_string": "two", "new_string": "TWO"}, "s2")
+    out = real("patch", {"path": str(f), "old_string": "two", "new_string": "TWO"}, "s1")
     i3 = os.stat(f).st_ino
-    print("INODES", i1, i2, i3, out[:200])
-    assert "TWO" in f.read_text()
+    assert len({i1, i2, i3}) == 3, "the tools are expected to replace the inode on every write"
+    assert "TWO" in f.read_text(), out
     assert _rows(env)[0][2] == Retention.file_ident(str(f.resolve()))
     _at(env, T0 + 120)
     assert not f.exists()
@@ -1323,5 +1336,90 @@ def test_a_removed_file_made_again_with_the_same_words_by_an_ordinary_chat_is_ke
     _write(plugin, f)
     f.unlink()
     _write(plugin, f, sid="s2", call="c2")
+    _at(env, T0 + 10 ** 6)
+    assert f.exists()
+
+
+def test_real_ordinary_chat_writing_the_same_words_keeps_its_file(real, plugin, env, tmp_path):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "config.yaml"
+    real("write_file", {"path": str(f), "content": "debug: false\n"}, "s1")
+    real("write_file", {"path": str(f), "content": "debug: false\n"}, "s2")
+    out = real("patch", {"path": str(f), "old_string": "false", "new_string": "true"}, "s2")
+    assert "true" in f.read_text(), out
+    _at(env, T0 + 10 ** 6)
+    assert f.exists()
+
+
+def test_real_ordinary_chat_replacing_the_file_by_patch_keeps_it(real, plugin, env, tmp_path):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "n.md"
+    real("write_file", {"path": str(f), "content": "secret\n"}, "s1")
+    text = f"*** Begin Patch\n*** Delete File: {f}\n*** Add File: {f}\n+ordinary all new\n*** End Patch\n"
+    out = real("patch", {"mode": "patch", "patch": text}, "s2")
+    assert "ordinary all new" in f.read_text(), out
+    _at(env, T0 + 10 ** 6)
+    assert f.exists()
+
+
+def test_a_file_that_cannot_be_read_at_its_deadline_is_deleted_later(plugin, env, tmp_path, monkeypatch):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "u.txt"
+    _write(plugin, f)
+
+    def unreadable(path):
+        raise PermissionError(13, "denied")
+
+    with monkeypatch.context() as m:
+        m.setattr(Retention, "file_ident", staticmethod(unreadable))
+        res = _at(env, T0 + 120)
+        assert res.files_deleted == 0 and res.failures == 1
+        assert env.r.tracks_file(str(f))
+    assert f.exists()
+    assert _at(env, T0 + 200).files_deleted == 1
+    assert not f.exists()
+
+
+def test_a_removed_attachments_path_reused_by_an_ordinary_chat_is_kept(plugin, env, tmp_path):
+    _session(env, "s2", chat_id=OTHER)
+    f = tmp_path / "doc.txt"
+    f.write_text("sent in by the chat")
+    env.r.observe("signal", GROUP, 120, [str(f)], sender="moana")
+    f.unlink()
+    _write(plugin, f, sid="s2")
+    _at(env, T0 + 10 ** 6)
+    assert f.exists()
+
+
+def test_a_busy_ledger_before_the_write_does_not_lose_a_new_file(plugin, env, tmp_path, monkeypatch):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "l.txt"
+    args = {"path": str(f)}
+
+    def busy(*a, **k):
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as m:
+        m.setattr(env.r, "forget_file", busy)
+        plugin._on_pre_tool_call(tool_name="write_file", args=args, session_id="s1", tool_call_id="c1")
+    f.write_text("secret")
+    plugin._on_post_tool_call(tool_name="write_file", args=args, session_id="s1", tool_call_id="c1")
+    assert _at(env, T0 + 120).files_deleted == 1
+
+
+def test_real_ordinary_chat_writing_an_identical_file_keeps_it(real, plugin, env, tmp_path):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "__init__.py"
+    real("write_file", {"path": str(f), "content": ""}, "s1")
+    assert env.r.tracks_file(str(f.resolve()))
+    real("write_file", {"path": str(f), "content": ""}, "s2")
     _at(env, T0 + 10 ** 6)
     assert f.exists()

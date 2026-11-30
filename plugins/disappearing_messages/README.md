@@ -88,14 +88,16 @@ among them.
     disappearing chats.
   - A tracked file moved by a patch is tracked at its new path with the
     deadline it had.
-  - If a tracked file is later edited in part from any chat, it stays tracked,
-    because it still holds the chat's text.
-  - If an ordinary chat replaces the whole file with `write_file`, or the path
-    is removed and made again by something else, the file now at that path
-    isn't the chat's any more and is kept. A written file is only deleted
-    while it still holds what the bot wrote (checked by a hash of the
-    content), so touching it, copying it back from a backup or moving the
-    volume doesn't save it, and replacing it does.
+  - If an ordinary chat then writes to the file with `write_file` or `patch`,
+    in whole or in part, the file becomes that chat's and is kept. The timer
+    never deletes an ordinary chat's work, so don't edit a disappearing
+    chat's file from an ordinary chat if it should still disappear.
+  - A written file is only deleted while it still holds what the bot wrote
+    (checked by a hash of the content). Touching it, copying it back from a
+    backup or moving the volume doesn't save it. If the path is removed and
+    made again by something else, the file now there isn't the chat's and is
+    kept.
+  - A file that can't be read at its deadline is tried again every sweep.
 - Session snapshot files and request dumps for the chat.
 - The session title, which is written from the conversation.
 
@@ -144,6 +146,8 @@ other chat keeps its text. Usage: `python3 scrub.py <copy.db> [<agent home>]`.
 - A tracked file whose content is changed by something other than
   `write_file` or `patch` (a shell command, another program) no longer holds
   what the bot wrote, so it is kept. The log says so when that happens.
+  That holds even if the disappearing chat later rewrites the whole file: by
+  then it counts as a file that was already there.
 - If the agent restarts between starting a write and finishing it, that one
   file is not tracked.
 - Folders the bot made to hold a file stay after the file is deleted.

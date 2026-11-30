@@ -220,21 +220,26 @@ def _resolve_written(path: str, task_id: str) -> Optional[str]:
         return str(p) if p.is_absolute() else None
 
 
-def _write_targets(tool_name: str, args: Dict[str, Any], task_id: str) -> List[Tuple[str, Optional[str], bool]]:
-    """(path, moved_from, replaces_everything) for each file this call may write."""
-    found: List[Tuple[str, Optional[str], bool]] = []
+def _write_targets(tool_name: str, args: Dict[str, Any], task_id: str) -> List[Tuple[str, Optional[str]]]:
+    """(path, moved_from) for each file this call may write."""
+    found: List[Tuple[str, Optional[str]]] = []
     if args.get("path"):
-        found.append((str(args["path"]), None, tool_name == "write_file"))
+        found.append((str(args["path"]), None))
     text = args.get("patch")
     if tool_name == "patch" and str(args.get("mode") or "") == "patch" and isinstance(text, str):
-        found += [(m.group(1).strip(), None, False) for m in _ADD_RE.finditer(text)]
-        found += [(m.group(1).strip(), None, False) for m in _UPDATE_RE.finditer(text)]
-        found += [(m.group(2).strip(), m.group(1).strip(), False) for m in _MOVE_RE.finditer(text)]
-    out: List[Tuple[str, Optional[str], bool]] = []
-    for path, source, whole in found:
+        found += [(m.group(1).strip(), None) for m in _ADD_RE.finditer(text)]
+        found += [(m.group(1).strip(), None) for m in _UPDATE_RE.finditer(text)]
+        found += [(m.group(2).strip(), m.group(1).strip()) for m in _MOVE_RE.finditer(text)]
+    out: List[Tuple[str, Optional[str]]] = []
+    seen: Set[Tuple[str, Optional[str]]] = set()
+    for path, source in found:
         resolved = _resolve_written(path, task_id)
-        if resolved:
-            out.append((resolved, _resolve_written(source, task_id) if source else None, whole))
+        if not resolved:
+            continue
+        item = (resolved, _resolve_written(source, task_id) if source else None)
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
     return out
 
 
@@ -253,20 +258,22 @@ def _write_key(session_id: str, tool_call_id: str, tool_name: str) -> Tuple[str,
 
 def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
                      task_id: str, tool_call_id: str) -> None:
-    """Before a file tool runs: work out which files will be this chat's.
+    """Before a file tool runs: work out what the call will do to our records.
 
-    * A path that isn't there yet, written in a disappearing chat: a new file,
-      tracked once the tool has made it.
-    * A path we already track, edited by any chat: still tracked afterwards,
-      because it still holds the chat's text. The exception is an ordinary
-      chat replacing the whole file with ``write_file``: that is a new file
-      of its own, and it stops being tracked there and then.
-    * "Already track" means the file at the path still holds what we
-      recorded. If something else replaced it since, the old row is dropped.
-    * A tracked file moved to a path that isn't there yet: tracked at the new
-      path with the deadline it had.
+    In a disappearing chat:
+      * a path that isn't there yet is a new file, tracked once the tool has
+        made it;
+      * a file we already track stays tracked after the edit.
+    In an ordinary chat:
+      * writing to a file we track makes it that chat's own: we stop tracking
+        it, so the timer can never delete an ordinary chat's work.
+    In any chat:
+      * a tracked file moved to a path that isn't there yet is tracked at the
+        new path with the deadline it had.
 
-    A file that existed before the chat touched it is never tracked.
+    A file that existed before a disappearing chat touched it is never
+    tracked. "Track" always means the file at the path still holds what we
+    recorded; a row left by a file since replaced or removed is dropped.
     """
     session_id = _session_for(session_id, task_id)
     key = _write_key(session_id, tool_call_id, tool_name)
@@ -276,18 +283,21 @@ def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
     owner = r.session_chat(session_id) if session_id else None
     timed = bool(owner and owner[0] in SUPPORTED_PLATFORMS and r.is_disappearing(*owner))
     steps: List[_Step] = []
-    for path, source, whole in _write_targets(tool_name, args, task_id):
+    for path, source in _write_targets(tool_name, args, task_id):
         exists = os.path.lexists(path)
-        if source is not None:
-            if not exists and r.tracks_file(source):
-                steps.append((MOVE, path, source))
-        elif not exists:
-            r.tracks_file(path)  # nothing is there: forget a row left by a file since removed
-            if timed:
-                steps.append((NEW, path, None))
-        elif r.tracks_file(path):
-            # An ordinary chat replacing the whole file makes it that chat's own.
-            steps.append((TOUCH if (timed or not whole) else RELEASE, path, None))
+        try:
+            if source is not None:
+                if not exists and r.tracks_file(source):
+                    steps.append((MOVE, path, source))
+            elif not exists:
+                r.forget_file(path)  # nothing is there: any row for it is left over
+            elif r.tracks_file(path):
+                steps.append((TOUCH if timed else RELEASE, path, None))
+        except Exception:
+            logger.warning("disappearing: could not read the ledger for a file write", exc_info=True)
+        # Decided without the ledger, so a busy ledger can't leave a new file untracked.
+        if source is None and not exists and timed:
+            steps.append((NEW, path, None))
     if not steps:
         return
     chat = owner if timed else None
@@ -298,7 +308,7 @@ def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
 
 
 def _on_post_tool_call(tool_name: str = "", session_id: str = "", tool_call_id: str = "",
-                       task_id: str = "", **_: Any):
+                       task_id: str = "", status: Optional[str] = None, **_: Any):
     if tool_name in NESTING_TOOLS:
         with _pending_lock:
             _task_sessions.pop(task_id or "", None)
@@ -315,7 +325,10 @@ def _on_post_tool_call(tool_name: str = "", session_id: str = "", tool_call_id: 
         try:
             r = _get()
             if what == RELEASE:
-                r.release_file(path)
+                if status == "error":
+                    r.tracks_file(path)  # the write failed: still ours unless it changed anyway
+                else:
+                    r.forget_file(path, written_only=True)
                 continue
             if not os.path.isfile(path) or os.path.islink(path):
                 continue
