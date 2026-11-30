@@ -86,25 +86,17 @@ among them.
   - A file first created in a disappearing chat is deleted even if the bot
     meant to keep it (a new script, a new skill file). Keep such work out of
     disappearing chats.
-  - A tracked file moved by a patch is tracked at its new path with the
-    deadline it had.
   - If an ordinary chat then writes to the file with `write_file` or `patch`,
     in whole or in part, and the write succeeds, the file becomes that
-    chat's and is kept. The timer
-    never deletes an ordinary chat's work, so don't edit a disappearing
-    chat's file from an ordinary chat if it should still disappear.
+    chat's and is kept. The timer never deletes an ordinary chat's work, so
+    don't edit a disappearing chat's file from an ordinary chat if it should
+    still disappear.
   - A written file is only deleted while it still holds what the bot wrote
     (checked by a hash of the content). Touching it, copying it back from a
     backup or moving the volume doesn't save it. If the path is removed and
     made again by something else, the file now there isn't the chat's and is
     kept.
   - A file that can't be read at its deadline is tried again every sweep.
-  - A patch that names one file in two headers (deletes it and adds it
-    again, say) is judged as a whole. If every file it names is the chat's
-    own or new, what is left afterwards is tracked. If it names any file
-    that was there before, it tracks nothing and a tracked file it names
-    stops being tracked, because what lands where depends on the order the
-    tool applies the headers.
 - Session snapshot files and request dumps for the chat.
 - The session title, which is written from the conversation.
 
@@ -150,6 +142,13 @@ other chat keeps its text. Usage: `python3 scrub.py <copy.db> [<agent home>]`.
   can't reach.
 - A file that existed before the chat and was edited there keeps the chat's
   text until something else removes it.
+- A file the bot moves or renames is not followed: the moved file is kept.
+  A multi-file patch that moves or deletes any file is not followed at all,
+  so a file it creates is kept too. Moves carry older content to new paths
+  in ways that can't be judged before the tool runs, and guessing wrong would
+  delete a file that was there before.
+- On a filesystem that ignores letter case, a file the bot writes again under
+  a different spelling of its name is kept.
 - A tracked file whose content is changed by something other than
   `write_file` or `patch` (a shell command, another program) no longer holds
   what the bot wrote, so it is kept. The log says so when that happens.

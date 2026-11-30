@@ -944,30 +944,6 @@ def test_editing_a_written_file_again_does_not_extend_it(plugin, env, tmp_path):
     assert not f.exists()
 
 
-def test_files_added_or_moved_by_a_multi_file_patch_are_tracked(plugin, env, tmp_path):
-    _session(env, "s1")
-    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
-    first = tmp_path / "first.txt"
-    _write(plugin, first)
-    added, moved, kept = tmp_path / "added.txt", tmp_path / "moved.txt", tmp_path / "kept.txt"
-    old, old_moved = tmp_path / "old.txt", tmp_path / "old-moved.txt"
-    kept.write_text("here before the chat")
-    old.write_text("here before the chat")
-    text = (
-        f"*** Begin Patch\n*** Add File: {added}\n+hi\n*** Update File: {kept}\n"
-        f"*** Move File: {first} -> {moved}\n*** Move File: {old} -> {old_moved}\n*** End Patch\n"
-    )
-    args = {"mode": "patch", "patch": text}
-    plugin._on_pre_tool_call(tool_name="patch", args=args, session_id="s1", tool_call_id="c9")
-    added.write_text("hi")
-    first.rename(moved)
-    old.rename(old_moved)
-    plugin._on_post_tool_call(tool_name="patch", args=args, session_id="s1", tool_call_id="c9", result="{}")
-    _at(env, T0 + 10 ** 6)
-    assert not added.exists() and not moved.exists()
-    assert kept.exists() and old_moved.exists()
-
-
 def test_tracking_a_written_file_never_blocks_the_tool(plugin, env, tmp_path, monkeypatch):
     _session(env, "s1")
     plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
@@ -1014,19 +990,6 @@ def test_a_real_write_file_call_is_tracked_end_to_end(plugin, env, tmp_path, mon
     assert env.r.tracks_file(str(f.resolve()))
     _at(env, T0 + 120)
     assert not f.exists()
-
-
-def test_a_failed_move_onto_an_existing_file_does_not_track_it(plugin, env, tmp_path):
-    _session(env, "s1")
-    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
-    made, soul = tmp_path / "made.txt", tmp_path / "SOUL.md"
-    _write(plugin, made)
-    soul.write_text("who I am")
-    args = {"mode": "patch", "patch": f"*** Begin Patch\n*** Move File: {made} -> {soul}\n*** End Patch\n"}
-    plugin._on_pre_tool_call(tool_name="patch", args=args, session_id="s1", tool_call_id="c2")
-    plugin._on_post_tool_call(tool_name="patch", args=args, session_id="s1", tool_call_id="c2", result="{}")
-    _at(env, T0 + 10 ** 6)
-    assert soul.exists() and not made.exists()
 
 
 def test_a_path_made_again_by_someone_else_is_not_deleted(plugin, env, tmp_path):
@@ -1233,17 +1196,6 @@ def test_real_ordinary_rewrite_then_move_is_kept(real, plugin, env, tmp_path):
     assert g.exists(), out
     _at(env, T0 + 10 ** 6)
     assert g.exists(), "ordinary chat's moved file was deleted"
-
-
-def test_real_move_keeps_the_file_on_the_timer(real, plugin, env, tmp_path):
-    _session(env, "s1")
-    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
-    f, g = tmp_path / "a.txt", tmp_path / "b.txt"
-    real("write_file", {"path": str(f), "content": "x\n"}, "s1")
-    out = real("patch", {"mode": "patch", "patch": f"*** Begin Patch\n*** Move File: {f} -> {g}\n*** End Patch\n"}, "s1")
-    assert g.exists() and not f.exists(), out
-    _at(env, T0 + 120)
-    assert not g.exists()
 
 
 def test_real_write_from_inside_execute_code_is_tracked(real, plugin, env, tmp_path):
@@ -1488,38 +1440,73 @@ def test_real_ordinary_delete_add_move_is_kept(real, plugin, env, tmp_path):
     assert b.exists() == had
 
 
-def test_real_ordinary_chat_moving_a_tracked_file_keeps_its_deadline(real, plugin, env, tmp_path):
-    _session(env, "s1")
-    _session(env, "s2", chat_id=OTHER)
-    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
-    a, b = tmp_path / "a.md", tmp_path / "b.md"
-    real("write_file", {"path": str(a), "content": "chat words\n"}, "s1")
-    env.clock.t = T0 + 100
-    out = real("patch", _patch(f"*** Move File: {a} -> {b}"), "s2")
-    assert b.exists(), out
-    assert _at(env, T0 + 120).files_deleted == 1
-    assert not b.exists()
+# ---------------------------------------------------------------- multi-file patches
 
-
-def test_real_delete_and_add_of_the_chats_own_file_stays_on_the_timer(real, plugin, env, tmp_path):
+def test_real_patch_of_adds_and_updates_is_followed(real, plugin, env, tmp_path):
     _session(env, "s1")
     plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
-    a = tmp_path / "a.md"
-    real("write_file", {"path": str(a), "content": "chat words\n"}, "s1")
-    env.clock.t = T0 + 100
-    out = real("patch", _patch(f"*** Delete File: {a}", f"*** Add File: {a}", "+new chat words"), "s1")
-    assert "new chat words" in a.read_text(), out
-    assert _at(env, T0 + 120).files_deleted == 1
-    assert not a.exists()
-
-
-def test_real_move_and_add_again_of_the_chats_own_file_tracks_both(real, plugin, env, tmp_path):
-    _session(env, "s1")
-    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
-    a, b = tmp_path / "a.md", tmp_path / "b.md"
-    real("write_file", {"path": str(a), "content": "chat words\n"}, "s1")
-    env.clock.t = T0 + 100  # the moved words keep the deadline they had
-    out = real("patch", _patch(f"*** Move File: {a} -> {b}", f"*** Add File: {a}", "+stub"), "s1")
-    assert a.exists() and b.exists(), out
+    mine, new, old = tmp_path / "mine.md", tmp_path / "new.md", tmp_path / "old.md"
+    old.write_text("here before the chat\n")
+    real("write_file", {"path": str(mine), "content": "chat words\n"}, "s1")
+    out = real("patch", _patch(
+        f"*** Add File: {new}", "+more chat words",
+        f"*** Update File: {mine}", "@@", "-chat words", "+chat words, edited",
+        f"*** Update File: {old}", "@@", "-here before the chat", "+here before the chat, edited",
+    ), "s1")
+    assert new.exists() and "edited" in mine.read_text() and "edited" in old.read_text(), out
     _at(env, T0 + 120)
-    assert not a.exists() and not b.exists()
+    assert not new.exists() and not mine.exists()
+    assert old.exists()
+
+
+@pytest.mark.parametrize("extra", ["move", "delete"])
+def test_real_patch_with_a_move_or_delete_tracks_nothing(real, plugin, env, tmp_path, extra):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    new, old, gone = tmp_path / "new.md", tmp_path / "old.md", tmp_path / "gone.md"
+    old.write_text("here before the chat\n")
+    header = f"*** Move File: {old} -> {gone}" if extra == "move" else f"*** Delete File: {old}"
+    out = real("patch", _patch(f"*** Add File: {new}", "+chat words", header), "s1")
+    assert new.exists(), out
+    _at(env, T0 + 10 ** 6)
+    assert new.exists()
+    with sqlite3.connect(env.r.ledger_path) as c:
+        assert c.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 0
+
+
+def test_real_add_then_move_into_its_folder_never_deletes_the_older_file(real, plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    d, other = tmp_path / "d", tmp_path / "other"
+    d.mkdir()
+    other.mkdir()
+    (other / "pre.txt").write_text("here before the chat\n")
+    real("patch", _patch(f"*** Add File: {d / 'pre.txt'}", "+x", f"*** Move File: {other / 'pre.txt'} -> {d}"), "s1")
+    _at(env, T0 + 10 ** 6)
+    assert (d / "pre.txt").exists() or (other / "pre.txt").exists()
+
+
+def test_real_moving_the_chats_own_file_leaves_it_untracked(real, plugin, env, tmp_path):
+    """A stated limit: a moved file is kept. It must at least never be deleted by mistake."""
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    a, b = tmp_path / "a.md", tmp_path / "b.md"
+    real("write_file", {"path": str(a), "content": "chat words\n"}, "s1")
+    out = real("patch", _patch(f"*** Move File: {a} -> {b}"), "s1")
+    assert b.exists() and not a.exists(), out
+    assert _at(env, T0 + 10 ** 6).files_deleted == 0
+    assert b.exists()
+    a.write_text("made later by an ordinary chat")
+    _at(env, T0 + 2 * 10 ** 6)
+    assert a.exists()
+
+
+def test_a_patch_the_parser_rejects_tracks_nothing(plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "x.md"
+    args = {"mode": "patch", "patch": 12345, "path": str(f)}
+    plugin._on_pre_tool_call(tool_name="patch", args=args, session_id="s1", tool_call_id="c1")
+    f.write_text("x")
+    plugin._on_post_tool_call(tool_name="patch", args=args, session_id="s1", tool_call_id="c1", status="ok")
+    assert not env.r.tracks_file(str(f))

@@ -54,7 +54,7 @@ _filter: Optional["RedactFilter"] = None
 _gateway_ref: Optional["weakref.ReferenceType"] = None
 # (session, tool call) -> (platform, chat_id, steps) between the two tool hooks.
 # platform and chat_id are None when the call came from a chat with no timer.
-_pending_writes: Dict[Tuple[str, str], Tuple[Optional[str], Optional[str], List[Tuple[str, str, Optional[str]]]]] = {}
+_pending_writes: Dict[Tuple[str, str], Tuple[Optional[str], Optional[str], List[Tuple[str, str]]]] = {}
 _pending_lock = threading.Lock()
 # Tools called from inside one of these arrive without a session id, only the
 # task id of the call that started them.
@@ -196,15 +196,9 @@ def _on_pre_gateway_dispatch(event: Any = None, gateway: Any = None, session_sto
     return None
 
 
-_ADD_RE = re.compile(r"^\*\*\*\s*Add\s+File:\s*(.+)$", re.MULTILINE)
-_UPDATE_RE = re.compile(r"^\*\*\*\s*Update\s+File:\s*(.+)$", re.MULTILINE)
-_DELETE_RE = re.compile(r"^\*\*\*\s*Delete\s+File:\s*(.+)$", re.MULTILINE)
-_MOVE_RE = re.compile(r"^\*\*\*\s*Move\s+File:\s*(.+?)\s*->\s*(.+)$", re.MULTILINE)
-
 # What a file-tool call may do to one path.
-NEW, TOUCH, MOVE, RELEASE, OURS = "new", "touch", "move", "release", "ours"
-# (what, path, moved_from or, for OURS, the latest deadline allowed)
-_Step = Tuple[str, str, Any]
+NEW, TOUCH, RELEASE = "new", "touch", "release"
+_Step = Tuple[str, str]
 
 
 def _resolve_written(path: str, task_id: str) -> Optional[str]:
@@ -221,41 +215,42 @@ def _resolve_written(path: str, task_id: str) -> Optional[str]:
         return str(p) if p.is_absolute() else None
 
 
-def _write_targets(tool_name: str, args: Dict[str, Any],
-                   task_id: str) -> Tuple[List[Tuple[str, Optional[str]]], List[str]]:
-    """((path, moved_from) for each file this call may write, files named twice or []).
+def _write_targets(tool_name: str, args: Dict[str, Any], task_id: str) -> List[str]:
+    """The files this call writes in place, or [] when we don't follow the call.
 
-    A multi-file patch can name one file in two headers (add it and move
-    something onto it, move it away and add it again). What ends up at such a
-    path depends on the order the tool applies them, which can't be judged
-    before it runs. For such a call the second value is every file it names.
+    Followed: ``write_file``, a ``patch`` on one path, and a multi-file patch
+    made only of Add and Update headers. Each of those writes new text at the
+    path it names and nothing else.
+
+    Not followed: a multi-file patch with a Move or Delete header. A move
+    carries a file's content to another path (or into a folder, or onto a file
+    that was already there), and what ends up where depends on the order the
+    tool applies the headers. Guessing wrong would put a file that was there
+    before on the timer, so nothing in such a call is tracked. The content
+    check still protects every file it touches: one whose content changed is
+    no longer deleted.
     """
-    found: List[Tuple[str, Optional[str]]] = []
-    named: List[str] = []
-    if args.get("path"):
-        found.append((str(args["path"]), None))
-    text = args.get("patch")
-    if tool_name == "patch" and str(args.get("mode") or "") == "patch" and isinstance(text, str):
-        found += [(m.group(1).strip(), None) for m in _ADD_RE.finditer(text)]
-        found += [(m.group(1).strip(), None) for m in _UPDATE_RE.finditer(text)]
-        found += [(m.group(2).strip(), m.group(1).strip()) for m in _MOVE_RE.finditer(text)]
-        named += [m.group(1).strip() for m in _DELETE_RE.finditer(text)]
-    out: List[Tuple[str, Optional[str]]] = []
-    seen: List[str] = []
-    for path in named:
+    paths: List[str] = []
+    if tool_name == "patch" and str(args.get("mode") or "") == "patch":
+        text = args.get("patch")
+        if not isinstance(text, str):
+            return []
+        try:
+            from tools.patch_parser import OperationType, parse_v4a_patch
+            operations, error = parse_v4a_patch(text)
+        except Exception:
+            return []
+        if error or any(op.operation not in (OperationType.ADD, OperationType.UPDATE) for op in operations):
+            return []
+        paths = [str(op.file_path) for op in operations]
+    elif args.get("path"):
+        paths = [str(args["path"])]
+    out: List[str] = []
+    for path in paths:
         resolved = _resolve_written(path, task_id)
-        if resolved:
-            seen.append(resolved)
-    for path, source in found:
-        resolved = _resolve_written(path, task_id)
-        if not resolved:
-            continue
-        moved_from = _resolve_written(source, task_id) if source else None
-        out.append((resolved, moved_from))
-        seen.append(resolved)
-        if moved_from:
-            seen.append(moved_from)
-    return out, ([] if len(seen) == len(set(seen)) else sorted(set(seen)))
+        if resolved and resolved not in out:
+            out.append(resolved)
+    return out
 
 
 def _session_for(session_id: str, task_id: str) -> str:
@@ -281,17 +276,9 @@ def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
       * a file we already track stays tracked after the edit.
     In an ordinary chat:
       * writing to a file we track makes it that chat's own: we stop tracking
-        it, so the timer can never delete an ordinary chat's work.
-    In any chat:
-      * a tracked file moved to a path that isn't there yet is tracked at the
-        new path with the deadline it had;
-      * a patch that names one file in two headers can't be judged header by
-        header. In a disappearing chat, if every file it names is the chat's
-        own or not there yet, whatever is left afterwards is tracked, no later
-        than the earliest deadline among them. Otherwise it tracks nothing,
-        and any tracked file it names stops being tracked.
-    Stopping only happens when the tool reports success. A write that failed,
-    was blocked, cancelled or timed out leaves the file on the timer.
+        it once the tool reports success, so the timer can never delete an
+        ordinary chat's work. A write that failed, was blocked, cancelled or
+        timed out leaves the file on the timer.
 
     A file that existed before a disappearing chat touched it is never
     tracked. "Track" always means the file at the path still holds what we
@@ -305,37 +292,18 @@ def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
     owner = r.session_chat(session_id) if session_id else None
     timed = bool(owner and owner[0] in SUPPORTED_PLATFORMS and r.is_disappearing(*owner))
     steps: List[_Step] = []
-    targets, tangled = _write_targets(tool_name, args, task_id)
-    if tangled:
-        # Can't tell what will end up where. If a disappearing chat's patch
-        # names only files that are its own or not there yet, everything left
-        # afterwards is its own. Otherwise nothing here is tracked afterwards.
-        try:
-            ours = [p for p in tangled if os.path.lexists(p) and r.tracks_file(p)]
-            others = [p for p in tangled if os.path.lexists(p) and p not in ours]
-            if timed and not others:
-                cap = r.earliest_deadline(ours)
-                steps += [(OURS, p, cap) for p in tangled]
-            else:
-                steps += [(RELEASE, p, None) for p in ours]
-        except Exception:
-            logger.warning("disappearing: could not read the ledger for a file write", exc_info=True)
-        targets = []
-    for path, source in targets:
+    for path in _write_targets(tool_name, args, task_id):
         exists = os.path.lexists(path)
         try:
-            if source is not None:
-                if not exists and r.tracks_file(source):
-                    steps.append((MOVE, path, source))
-            elif not exists:
+            if not exists:
                 r.forget_file(path)  # nothing is there: any row for it is left over
             elif r.tracks_file(path):
-                steps.append((TOUCH if timed else RELEASE, path, None))
+                steps.append((TOUCH if timed else RELEASE, path))
         except Exception:
             logger.warning("disappearing: could not read the ledger for a file write", exc_info=True)
         # Decided without the ledger, so a busy ledger can't leave a new file untracked.
-        if source is None and not exists and timed:
-            steps.append((NEW, path, None))
+        if not exists and timed:
+            steps.append((NEW, path))
     if not steps:
         return
     chat = owner if timed else None
@@ -359,7 +327,7 @@ def _on_post_tool_call(tool_name: str = "", session_id: str = "", tool_call_id: 
     if not pending:
         return None
     platform, chat_id, steps = pending
-    for what, path, source in steps:
+    for what, path in steps:
         try:
             r = _get()
             if what == RELEASE:
@@ -373,12 +341,8 @@ def _on_post_tool_call(tool_name: str = "", session_id: str = "", tool_call_id: 
                 continue
             if what == NEW:
                 r.track_file(platform, chat_id, path)
-            elif what == OURS:
-                r.track_file(platform, chat_id, path, not_after=source)
             elif what == TOUCH:
                 r.touch_file(path, platform, chat_id)
-            elif what == MOVE and not os.path.lexists(source):
-                r.move_file(source, path, platform, chat_id)
         except Exception:
             logger.warning("disappearing: could not put a written file on the timer", exc_info=True)
     return None
