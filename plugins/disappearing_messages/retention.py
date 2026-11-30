@@ -480,16 +480,21 @@ class Retention:
 
         return self._file_tx(work)
 
-    def touch_file(self, path: str, platform: Optional[str] = None, chat_id: Optional[str] = None) -> bool:
+    def touch_file(self, path: str, platform: Optional[str] = None, chat_id: Optional[str] = None,
+                   expected: Optional[str] = None) -> bool:
         """A tracked file was changed in place: keep tracking the file now at ``path``.
 
         Its deadline stays, or moves earlier when the change came from a chat
-        with a shorter timer. Never later.
+        with a shorter timer. Never later. ``expected`` is the ident of what
+        the call wrote, when that is known: if the file holds something else,
+        another writer got there, and the row stands only if nothing changed.
         """
         path = str(path)
         ident = self.file_ident(path)
         if ident is None:
             return False
+        if expected is not None and ident != expected:
+            return self.tracks_file(path)
         deadline = self._new_deadline(platform, chat_id)
 
         def work(conn: sqlite3.Connection) -> bool:
@@ -536,6 +541,35 @@ class Retention:
             self._file_tx(work)
             logger.info("disappearing: a written file was replaced by something else; no longer tracking it")
         return len(stale) < len(rows)
+
+    def forget_under(self, paths: Iterable[str]) -> int:
+        """Stop tracking every written file at or under any of these paths.
+
+        For a call we can't follow. It may name a folder (a move into a folder
+        lands at folder/name) or spell a name in another letter case, so the
+        match is by folder and ignores case. Only ever drops rows: it errs
+        toward keeping files. Inbound attachments keep their rows.
+        """
+        named = [os.path.normpath(str(p)).casefold() for p in paths if p]
+        if not named:
+            return 0
+        conn = self._ledger()
+        try:
+            rows = conn.execute("SELECT id, path FROM files WHERE ident IS NOT NULL").fetchall()
+        finally:
+            conn.close()
+        gone = []
+        for fid, path in rows:
+            mine = os.path.normpath(path).casefold()
+            if any(mine == n or mine.startswith(n.rstrip(os.sep) + os.sep) for n in named):
+                gone.append((fid,))
+        if gone:
+            def work(conn: sqlite3.Connection) -> bool:
+                conn.executemany("DELETE FROM files WHERE id=?", gone)
+                return True
+
+            self._file_tx(work)
+        return len(gone)
 
     def forget_file(self, path: str, written_only: bool = False) -> None:
         """Stop tracking ``path``, whatever is there.

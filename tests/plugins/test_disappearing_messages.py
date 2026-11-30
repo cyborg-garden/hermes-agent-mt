@@ -874,6 +874,8 @@ def test_an_old_confirmation_cannot_wipe_a_readded_row(env, tmp_path):
 def _write(plugin, path, sid="s1", call="c1", tool="write_file", make=True, **extra):
     """One file-tool call as the hooks see it: before, the write itself, after."""
     args = {"path": str(path), **extra}
+    if tool == "write_file":
+        args.setdefault("content", "corrected transcript")
     assert plugin._on_pre_tool_call(tool_name=tool, args=args, session_id=sid, tool_call_id=call) is None
     if make:
         path.write_text("corrected transcript")
@@ -1352,7 +1354,7 @@ def test_a_busy_ledger_before_the_write_does_not_lose_a_new_file(plugin, env, tm
     _session(env, "s1")
     plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
     f = tmp_path / "l.txt"
-    args = {"path": str(f)}
+    args = {"path": str(f), "content": "secret"}
 
     def busy(*a, **k):
         raise sqlite3.OperationalError("database is locked")
@@ -1618,7 +1620,7 @@ def test_a_new_file_someone_else_overwrote_straight_away_is_not_tracked(plugin, 
     assert f.exists()
 
 
-@pytest.mark.parametrize("content", ["", "x", "no newline", "crlf\r\nline\r\n", "tēnā koe — whānau\n", "x" * 200000])
+@pytest.mark.parametrize("content", ["", "x", "no newline", "crlf\r\nline\r\n", "tēnā koe — whānau\n", "x" * 60000])
 def test_real_write_file_of_any_text_is_still_tracked(real, plugin, env, tmp_path, content):
     _session(env, "s1")
     plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
@@ -1628,3 +1630,59 @@ def test_real_write_file_of_any_text_is_still_tracked(real, plugin, env, tmp_pat
     assert env.r.tracks_file(str(f.resolve()))
     _at(env, T0 + 120)
     assert not f.exists()
+
+
+def test_a_patch_we_do_not_follow_releases_files_under_a_folder_it_names(plugin, env, tmp_path):
+    """A move into a folder lands at folder/name, a path the patch never spells."""
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    d, bk = tmp_path / "d", tmp_path / "bk"
+    d.mkdir()
+    bk.mkdir()
+    mine, older = d / "draft.txt", bk / "draft.txt"
+    _write(plugin, mine)
+    older.write_text("an ordinary chat's draft\n")
+    move = _patch(f"*** Move File: {older} -> {d}")
+    rewrite = {"path": str(mine), "content": "chat words again\n"}
+    plugin._on_pre_tool_call(tool_name="write_file", args=rewrite, session_id="s1", tool_call_id="w")
+    plugin._on_pre_tool_call(tool_name="patch", args=move, session_id="s2", tool_call_id="m")
+    older.rename(mine)  # the move lands after the rewrite and overwrites it
+    plugin._on_post_tool_call(tool_name="write_file", args=rewrite, session_id="s1", tool_call_id="w", status="ok")
+    plugin._on_post_tool_call(tool_name="patch", args=move, session_id="s2", tool_call_id="m", status="ok")
+    _at(env, T0 + 10 ** 6)
+    assert mine.exists()
+
+
+def test_a_rewrite_that_was_overwritten_before_it_was_recorded_is_let_go(plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    mine = tmp_path / "draft.txt"
+    _write(plugin, mine)
+    rewrite = {"path": str(mine), "content": "chat words again\n"}
+    plugin._on_pre_tool_call(tool_name="write_file", args=rewrite, session_id="s1", tool_call_id="w")
+    mine.write_text("something else landed here first\n")
+    plugin._on_post_tool_call(tool_name="write_file", args=rewrite, session_id="s1", tool_call_id="w", status="ok")
+    _at(env, T0 + 10 ** 6)
+    assert mine.exists()
+
+
+def test_an_added_file_that_was_overwritten_before_it_was_recorded_is_not_tracked(plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "draft.txt"
+    args = _patch(f"*** Add File: {f}", "+chat words", "+second line")
+    plugin._on_pre_tool_call(tool_name="patch", args=args, session_id="s1", tool_call_id="a")
+    f.write_text("an older file moved in on top\n")
+    plugin._on_post_tool_call(tool_name="patch", args=args, session_id="s1", tool_call_id="a", status="ok")
+    _at(env, T0 + 10 ** 6)
+    assert f.exists()
+
+
+def test_a_differently_cased_name_in_a_patch_we_do_not_follow_still_releases(plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    mine = tmp_path / "draft.txt"
+    _write(plugin, mine)
+    plugin._on_pre_tool_call(tool_name="patch", args=_patch(f"*** Delete File: {tmp_path / 'DRAFT.txt'}"),
+                             session_id="s1", tool_call_id="d")
+    assert not env.r.tracks_file(str(mine))

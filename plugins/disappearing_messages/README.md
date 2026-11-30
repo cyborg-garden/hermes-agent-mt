@@ -98,6 +98,8 @@ among them.
     isn't the chat's and is kept. A file there with exactly the same bytes is
     treated as the chat's and deleted.
   - A file that can't be read at its deadline is tried again every sweep.
+  - A file is only recorded if it holds exactly what the bot's call wrote.
+    If something else wrote to the path in the same moment, it is left alone.
 - Session snapshot files and request dumps for the chat.
 - The session title, which is written from the conversation.
 
@@ -145,8 +147,9 @@ other chat keeps its text. Usage: `python3 scrub.py <copy.db> [<agent home>]`.
   text until something else removes it.
 - A file the bot moves or renames is not followed: the moved file is kept.
   A multi-file patch that moves or deletes any file is not followed at all,
-  so a file it creates is kept too, and any written file it names stops
-  being tracked. Moves carry older content to new paths in ways that can't
+  so a file it creates is kept too, and any written file it names, or that
+  sits in a folder it names, stops being tracked. Moves carry older content
+  to new paths in ways that can't
   be judged before the tool runs, and guessing wrong would delete a file
   that was there before.
 - A multi-file patch that fails part way reports an error, so files it did
