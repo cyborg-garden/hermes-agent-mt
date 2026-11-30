@@ -121,6 +121,7 @@ def adapter(monkeypatch):
         "DISCORD_HISTORY_BACKFILL_LIMIT",
         "DISCORD_ALLOW_BOTS",
         "DISCORD_OBSERVE_UNMENTIONED",
+        "DISCORD_REPLY_COUNTS_AS_MENTION",
     ):
         monkeypatch.delenv(_var, raising=False)
 
@@ -1426,3 +1427,296 @@ async def test_discord_text_batch_keeps_split_tail_in_mentioned_turn(adapter, mo
     assert [e.observe_only for e in events] == [False]
     assert events[0].text.endswith("TAIL")
     assert body in events[0].text
+
+
+# ---------------------------------------------------------------------------
+# reply_counts_as_mention: a human's reply to one of this bot's messages
+# passes the require-mention gates even when the reply ping is switched off.
+# ---------------------------------------------------------------------------
+
+OTHER_HUMAN_ID = 4242
+OTHER_BOT_ID = 7777
+
+
+def _reply_reference(*, author=None, resolved="message", cached=None):
+    """Build a fake ``message.reference``.
+
+    ``resolved="message"`` gives a resolved message written by ``author``;
+    ``resolved="deleted"`` mimics ``discord.DeletedReferencedMessage`` (it has
+    ids but no ``author``); ``resolved=None`` leaves the reference unresolved.
+    """
+    if resolved == "message":
+        resolved_obj = SimpleNamespace(id=555, author=author, content="earlier", attachments=[])
+    elif resolved == "deleted":
+        resolved_obj = SimpleNamespace(id=555, channel_id=1, guild_id=1)
+    else:
+        resolved_obj = None
+    return SimpleNamespace(message_id=555, resolved=resolved_obj, cached_message=cached)
+
+
+def make_reply(*, channel, reference, content="and another thing", author=None, mentions=None):
+    message = make_message(
+        channel=channel,
+        content=content,
+        mentions=mentions,
+        msg_type=discord_platform.discord.MessageType.reply,
+    )
+    message.reference = reference
+    if author is not None:
+        message.author = author
+    return message
+
+
+@pytest.mark.asyncio
+async def test_discord_human_reply_to_bot_counts_as_mention_in_channel(adapter, monkeypatch):
+    """A reply to our message with the ping off is admitted in a channel."""
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+    adapter._auto_create_thread = AsyncMock()
+
+    message = make_reply(
+        channel=FakeTextChannel(channel_id=123),
+        reference=_reply_reference(author=adapter._client.user),
+    )
+    await adapter._handle_message(message)
+
+    adapter.handle_message.assert_awaited_once()
+    event = adapter.handle_message.await_args.args[0]
+    assert event.text == "and another thing"
+    assert event.observe_only is False
+    # Replies never start a new thread.
+    adapter._auto_create_thread.assert_not_awaited()
+    assert event.source.chat_id == "123"
+
+
+@pytest.mark.asyncio
+async def test_discord_human_reply_to_bot_counts_as_mention_in_thread(adapter, monkeypatch):
+    """thread_require_mention=true still admits a reply to our message."""
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+    monkeypatch.setenv("DISCORD_THREAD_REQUIRE_MENTION", "true")
+
+    thread = FakeThread(channel_id=456, name="shared thread")
+    adapter._threads.mark("456")
+
+    message = make_reply(channel=thread, reference=_reply_reference(author=adapter._client.user))
+    await adapter._handle_message(message)
+
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_discord_reply_resolves_author_from_cached_message(adapter, monkeypatch):
+    """With no resolved message, the gateway cache copy names the author."""
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+
+    cached = SimpleNamespace(id=555, author=adapter._client.user, content="earlier", attachments=[])
+    message = make_reply(
+        channel=FakeTextChannel(channel_id=123),
+        reference=_reply_reference(resolved=None, cached=cached),
+    )
+    await adapter._handle_message(message)
+
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_discord_human_reply_to_someone_else_still_requires_mention(adapter, monkeypatch):
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+
+    someone = SimpleNamespace(id=OTHER_HUMAN_ID, bot=False)
+    message = make_reply(
+        channel=FakeTextChannel(channel_id=123),
+        reference=_reply_reference(author=someone),
+    )
+    await adapter._handle_message(message)
+
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_thread", [False, True], ids=["channel", "thread"])
+async def test_discord_bot_reply_to_bot_is_not_a_mention(adapter, monkeypatch, in_thread):
+    """Agents answer with Discord replies, so a bot's reply never counts.
+
+    DISCORD_ALLOW_BOTS=all lets the bot author reach the mention gate; the
+    gate must still drop it, or two agents would answer each other forever.
+    """
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+    monkeypatch.setenv("DISCORD_THREAD_REQUIRE_MENTION", "true")
+    monkeypatch.setenv("DISCORD_ALLOW_BOTS", "all")
+
+    if in_thread:
+        channel = FakeThread(channel_id=456, name="shared thread")
+        adapter._threads.mark("456")
+    else:
+        channel = FakeTextChannel(channel_id=123)
+    other_bot = SimpleNamespace(id=OTHER_BOT_ID, display_name="OtherBot", name="OtherBot", bot=True)
+    message = make_reply(
+        channel=channel,
+        reference=_reply_reference(author=adapter._client.user),
+        author=other_bot,
+    )
+
+    assert adapter._is_human_reply_to_self(message) is False
+    await adapter._handle_message(message)
+
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resolved", ["deleted", None], ids=["deleted", "unresolved"])
+async def test_discord_reply_to_deleted_or_unresolved_message_is_dropped(adapter, monkeypatch, resolved):
+    """An author that cannot be read without a fetch fails closed."""
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+
+    message = make_reply(
+        channel=FakeTextChannel(channel_id=123),
+        reference=_reply_reference(resolved=resolved),
+    )
+    await adapter._handle_message(message)
+
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_discord_forward_of_bot_message_is_not_a_reply(adapter, monkeypatch):
+    """Only the reply message type counts; other references stay gated."""
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+
+    message = make_reply(
+        channel=FakeTextChannel(channel_id=123),
+        reference=_reply_reference(author=adapter._client.user),
+    )
+    message.type = discord_platform.discord.MessageType.default
+    await adapter._handle_message(message)
+
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["env", "config"])
+async def test_discord_reply_counts_as_mention_kill_switch(adapter, monkeypatch, source):
+    """Switched off, a reply with the ping off is gated like any message."""
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+    if source == "env":
+        monkeypatch.setenv("DISCORD_REPLY_COUNTS_AS_MENTION", "false")
+    else:
+        adapter.config.extra["reply_counts_as_mention"] = False
+
+    message = make_reply(
+        channel=FakeTextChannel(channel_id=123),
+        reference=_reply_reference(author=adapter._client.user),
+    )
+    await adapter._handle_message(message)
+
+    adapter.handle_message.assert_not_awaited()
+
+
+def test_discord_reply_counts_as_mention_defaults_true(adapter):
+    assert "reply_counts_as_mention" not in adapter.config.extra
+    assert adapter._discord_reply_counts_as_mention() is True
+
+
+@pytest.mark.asyncio
+async def test_discord_reply_to_bot_still_respects_ignored_channels(adapter, monkeypatch):
+    """The reply rule only stands in for the mention; channel gates still win."""
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+    monkeypatch.setenv("DISCORD_IGNORED_CHANNELS", "123")
+
+    message = make_reply(
+        channel=FakeTextChannel(channel_id=123),
+        reference=_reply_reference(author=adapter._client.user),
+    )
+    await adapter._handle_message(message)
+
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_discord_reply_to_bot_still_respects_allowed_channels(adapter, monkeypatch):
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+    monkeypatch.setenv("DISCORD_ALLOWED_CHANNELS", "999001")
+
+    message = make_reply(
+        channel=FakeTextChannel(channel_id=123),
+        reference=_reply_reference(author=adapter._client.user),
+    )
+    await adapter._handle_message(message)
+
+    adapter.handle_message.assert_not_awaited()
+
+
+# The live path and the recovered path must agree on a reply to our message:
+# neither may drop what the other admits, and neither may admit what the
+# intake filters refuse.
+
+
+def _ingress(adapter, path):
+    adapter._ready_event.set()
+    return adapter._dispatch_discord_message if path == "live" else adapter._dispatch_recovered_message
+
+
+def _guild_reply(adapter, *, reply_to=None, **kwargs):
+    message = make_reply(
+        channel=FakeTextChannel(channel_id=123),
+        reference=_reply_reference(author=reply_to or adapter._client.user),
+        **kwargs,
+    )
+    message.guild = SimpleNamespace(id=1)
+    return message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["live", "recovered"])
+async def test_discord_reply_to_bot_is_admitted_on_every_ingress_path(adapter, monkeypatch, path):
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+    adapter._is_allowed_user = MagicMock(return_value=True)
+
+    assert await _ingress(adapter, path)(_guild_reply(adapter)) is True
+
+    adapter.handle_message.assert_awaited_once()
+    assert adapter.handle_message.await_args.args[0].observe_only is False
+
+
+def _refused_reply_to_someone_else(monkeypatch):
+    return {"reply_to": SimpleNamespace(id=OTHER_HUMAN_ID, bot=False)}
+
+
+def _refused_kill_switch(monkeypatch):
+    monkeypatch.setenv("DISCORD_REPLY_COUNTS_AS_MENTION", "false")
+    return {}
+
+
+def _refused_other_bot_mentioned(monkeypatch):
+    return {
+        "mentions": [SimpleNamespace(id=OTHER_BOT_ID, bot=True)],
+        "content": f"<@{OTHER_BOT_ID}> what do you think",
+    }
+
+
+def _refused_bot_author(monkeypatch):
+    # Open bot admission as far as it goes; the reply still is not a mention.
+    monkeypatch.setenv("DISCORD_ALLOW_BOTS", "all")
+    monkeypatch.setenv("DISCORD_BOTS_REQUIRE_INLINE_MENTION", "false")
+    return {"author": SimpleNamespace(id=OTHER_BOT_ID, display_name="OtherBot", name="OtherBot", bot=True)}
+
+
+_REFUSED_REPLY_CASES = {
+    "reply_to_someone_else": _refused_reply_to_someone_else,
+    "kill_switch": _refused_kill_switch,
+    "user_not_allowed": lambda monkeypatch: {},
+    "other_bot_mentioned": _refused_other_bot_mentioned,
+    "bot_author": _refused_bot_author,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["live", "recovered"])
+@pytest.mark.parametrize("case", sorted(_REFUSED_REPLY_CASES))
+async def test_discord_reply_gates_agree_on_every_ingress_path(adapter, monkeypatch, path, case):
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "true")
+    adapter._is_allowed_user = MagicMock(return_value=case != "user_not_allowed")
+    kwargs = _REFUSED_REPLY_CASES[case](monkeypatch)
+
+    assert await _ingress(adapter, path)(_guild_reply(adapter, **kwargs)) is False
+
+    adapter.handle_message.assert_not_awaited()
