@@ -1051,7 +1051,7 @@ def test_an_ordinary_chat_replacing_the_whole_file_keeps_its_copy(plugin, env, t
     plugin._on_pre_tool_call(tool_name="write_file", args=args, session_id="s2", tool_call_id="c2")
     f.unlink()
     f.write_text("all new text from the ordinary chat")
-    plugin._on_post_tool_call(tool_name="write_file", args=args, session_id="s2", tool_call_id="c2", result="{}")
+    plugin._on_post_tool_call(tool_name="write_file", args=args, session_id="s2", tool_call_id="c2", status="ok")
     _at(env, T0 + 10 ** 6)
     assert f.exists()
 
@@ -1423,3 +1423,103 @@ def test_real_ordinary_chat_writing_an_identical_file_keeps_it(real, plugin, env
     real("write_file", {"path": str(f), "content": ""}, "s2")
     _at(env, T0 + 10 ** 6)
     assert f.exists()
+
+
+@pytest.mark.parametrize("status", ["error", "blocked", "cancelled", "timeout", None])
+def test_an_ordinary_chats_write_that_did_not_happen_leaves_the_timer_on(plugin, env, tmp_path, status):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "notes.md"
+    _write(plugin, f)
+    args = {"path": str(f), "content": "x"}
+    plugin._on_pre_tool_call(tool_name="write_file", args=args, session_id="s2", tool_call_id="c2")
+    plugin._on_post_tool_call(tool_name="write_file", args=args, session_id="s2", tool_call_id="c2", status=status)
+    assert _at(env, T0 + 120).files_deleted == 1
+
+
+def _patch(*headers):
+    return {"mode": "patch", "patch": "*** Begin Patch\n" + "\n".join(headers) + "\n*** End Patch\n"}
+
+
+def test_real_add_then_move_onto_it_never_deletes_the_older_file(real, plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    soul, b = tmp_path / "SOUL.md", tmp_path / "b.md"
+    soul.write_text("who I am\n")
+    real("patch", _patch(f"*** Add File: {b}", "+x", f"*** Move File: {soul} -> {b}"), "s1")
+    _at(env, T0 + 10 ** 6)
+    assert soul.exists() or b.exists()
+
+
+def test_real_two_moves_onto_one_path_never_delete_the_older_file(real, plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    soul, x, b = tmp_path / "SOUL.md", tmp_path / "x.md", tmp_path / "b.md"
+    soul.write_text("who I am\n")
+    real("write_file", {"path": str(x), "content": "chat words\n"}, "s1")
+    real("patch", _patch(f"*** Move File: {x} -> {b}", f"*** Move File: {soul} -> {b}"), "s1")
+    _at(env, T0 + 10 ** 6)
+    assert soul.exists() or b.exists()
+
+
+def test_real_ordinary_move_then_add_over_it_is_kept(real, plugin, env, tmp_path):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    a, b = tmp_path / "a.md", tmp_path / "b.md"
+    real("write_file", {"path": str(a), "content": "chat words\n"}, "s1")
+    real("patch", _patch(f"*** Move File: {a} -> {b}", f"*** Add File: {b}", "+ordinary text"), "s2")
+    had = b.exists()
+    _at(env, T0 + 10 ** 6)
+    assert b.exists() == had
+
+
+def test_real_ordinary_delete_add_move_is_kept(real, plugin, env, tmp_path):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    a, b = tmp_path / "a.md", tmp_path / "b.md"
+    real("write_file", {"path": str(a), "content": "chat words\n"}, "s1")
+    real("patch", _patch(f"*** Delete File: {a}", f"*** Add File: {b}", "+ordinary text",
+                         f"*** Move File: {a} -> {b}"), "s2")
+    had = b.exists()
+    _at(env, T0 + 10 ** 6)
+    assert b.exists() == had
+
+
+def test_real_ordinary_chat_moving_a_tracked_file_keeps_its_deadline(real, plugin, env, tmp_path):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    a, b = tmp_path / "a.md", tmp_path / "b.md"
+    real("write_file", {"path": str(a), "content": "chat words\n"}, "s1")
+    env.clock.t = T0 + 100
+    out = real("patch", _patch(f"*** Move File: {a} -> {b}"), "s2")
+    assert b.exists(), out
+    assert _at(env, T0 + 120).files_deleted == 1
+    assert not b.exists()
+
+
+def test_real_delete_and_add_of_the_chats_own_file_stays_on_the_timer(real, plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    a = tmp_path / "a.md"
+    real("write_file", {"path": str(a), "content": "chat words\n"}, "s1")
+    env.clock.t = T0 + 100
+    out = real("patch", _patch(f"*** Delete File: {a}", f"*** Add File: {a}", "+new chat words"), "s1")
+    assert "new chat words" in a.read_text(), out
+    assert _at(env, T0 + 120).files_deleted == 1
+    assert not a.exists()
+
+
+def test_real_move_and_add_again_of_the_chats_own_file_tracks_both(real, plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    a, b = tmp_path / "a.md", tmp_path / "b.md"
+    real("write_file", {"path": str(a), "content": "chat words\n"}, "s1")
+    env.clock.t = T0 + 100  # the moved words keep the deadline they had
+    out = real("patch", _patch(f"*** Move File: {a} -> {b}", f"*** Add File: {a}", "+stub"), "s1")
+    assert a.exists() and b.exists(), out
+    _at(env, T0 + 120)
+    assert not a.exists() and not b.exists()

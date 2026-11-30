@@ -440,17 +440,22 @@ class Retention:
             return None
         return self.clock() + ttl - early_margin(ttl)
 
-    def track_file(self, platform: str, chat_id: str, path: str) -> bool:
+    def track_file(self, platform: str, chat_id: str, path: str,
+                   not_after: Optional[float] = None) -> bool:
         """Put a file the agent just created for this chat on the chat's timer.
 
         The clock starts now. A path that is already tracked keeps the earlier
         of the two deadlines, so writing a file again never extends it.
+        ``not_after`` caps the deadline when the file was made from older
+        tracked files.
         """
         path = str(path)
         deadline = self._new_deadline(platform, chat_id)
         ident = self.file_ident(path)
         if deadline is None or ident is None:
             return False
+        if not_after is not None:
+            deadline = min(deadline, not_after)
 
         def work(conn: sqlite3.Connection) -> bool:
             if conn.execute("SELECT 1 FROM files WHERE path=? LIMIT 1", (path,)).fetchone():
@@ -548,6 +553,19 @@ class Retention:
             self._file_tx(work)
             logger.info("disappearing: a written file was replaced by something else; no longer tracking it")
         return len(stale) < len(rows)
+
+    def earliest_deadline(self, paths: Iterable[str]) -> Optional[float]:
+        """The soonest deadline among these tracked paths, if any is tracked."""
+        paths = [str(p) for p in paths]
+        if not paths:
+            return None
+        conn = self._ledger()
+        try:
+            marks = ",".join("?" * len(paths))
+            row = conn.execute(f"SELECT MIN(expires_at) FROM files WHERE path IN ({marks})", paths).fetchone()
+        finally:
+            conn.close()
+        return None if row is None or row[0] is None else float(row[0])
 
     def forget_file(self, path: str, written_only: bool = False) -> None:
         """Stop tracking ``path``, whatever is there.

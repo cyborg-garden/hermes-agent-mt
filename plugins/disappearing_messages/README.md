@@ -89,7 +89,8 @@ among them.
   - A tracked file moved by a patch is tracked at its new path with the
     deadline it had.
   - If an ordinary chat then writes to the file with `write_file` or `patch`,
-    in whole or in part, the file becomes that chat's and is kept. The timer
+    in whole or in part, and the write succeeds, the file becomes that
+    chat's and is kept. The timer
     never deletes an ordinary chat's work, so don't edit a disappearing
     chat's file from an ordinary chat if it should still disappear.
   - A written file is only deleted while it still holds what the bot wrote
@@ -98,6 +99,12 @@ among them.
     made again by something else, the file now there isn't the chat's and is
     kept.
   - A file that can't be read at its deadline is tried again every sweep.
+  - A patch that names one file in two headers (deletes it and adds it
+    again, say) is judged as a whole. If every file it names is the chat's
+    own or new, what is left afterwards is tracked. If it names any file
+    that was there before, it tracks nothing and a tracked file it names
+    stops being tracked, because what lands where depends on the order the
+    tool applies the headers.
 - Session snapshot files and request dumps for the chat.
 - The session title, which is written from the conversation.
 
