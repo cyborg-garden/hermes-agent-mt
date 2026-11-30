@@ -76,12 +76,24 @@ among them.
   `~/Documents`, `~/Desktop` and `~/Downloads`, so the sweeper fails every
   minute ("Operation not permitted" in the log) and nothing is deleted.
   Copy the script again after you update it.
-- Files the bot writes in the chat with `write_file` or `patch`, for example a
-  corrected transcript it sends back. The file's clock starts when it is
-  written. Writing it again doesn't extend it, and a file moved by a patch
-  keeps the deadline it had. Only files the chat created are tracked: a file
-  that was there before the bot touched it is never deleted, so the timer
-  can't remove the agent's own files.
+- Files the bot creates in the chat with `write_file` or `patch`, including
+  from inside `execute_code`: for example a corrected transcript it sends
+  back. The rules:
+  - The clock starts when the file is written. Writing it again never extends
+    it, and a shorter timer pulls the deadline in.
+  - Only a file the chat created is tracked. A file that was already there
+    when the bot wrote to it is left alone.
+  - A file first created in a disappearing chat is deleted even if the bot
+    meant to keep it (a new script, a new skill file). Keep such work out of
+    disappearing chats.
+  - A tracked file moved by a patch is tracked at its new path with the
+    deadline it had.
+  - If a tracked file is later edited in part from any chat, it stays tracked,
+    because it still holds the chat's text.
+  - If an ordinary chat replaces the whole file with `write_file`, or the path
+    is removed and made again by something else, the file now at that path
+    isn't the chat's any more and is kept. The sweep checks it is still the
+    same file before deleting it.
 - Session snapshot files and request dumps for the chat.
 - The session title, which is written from the conversation.
 
@@ -123,11 +135,16 @@ other chat keeps its text. Usage: `python3 scrub.py <copy.db> [<agent home>]`.
   long-job folder) are that tool's job to clean up.
 - Files the bot makes with a shell command, or with any tool other than
   `write_file` and `patch`, are not tracked. Neither are files written inside
-  a sandbox (Docker, Modal and the like), which this process can't reach.
+  a sandbox (Docker, Modal and the like) or over SSH, which this process
+  can't reach.
 - A file that existed before the chat and was edited there keeps the chat's
   text until something else removes it.
-- If the agent restarts in the instant between starting a write and finishing
-  it, that one file is not tracked.
+- A tracked file changed by something other than `write_file` or `patch` (a
+  shell command, another program) no longer looks like the same file, so it is
+  kept.
+- If the agent restarts between starting a write and finishing it, that one
+  file is not tracked.
+- Folders the bot made to hold a file stay after the file is deleted.
 - It does not delete anything stored before it was turned on, or log lines
   written before then. It only blanks previews on log lines that name the chat
   or one of its sessions, and a brand-new session is only known after the next

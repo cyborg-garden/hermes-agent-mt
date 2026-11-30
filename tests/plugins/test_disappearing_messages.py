@@ -1013,3 +1013,126 @@ def test_a_real_write_file_call_is_tracked_end_to_end(plugin, env, tmp_path, mon
     assert env.r.tracks_file(str(f.resolve()))
     _at(env, T0 + 120)
     assert not f.exists()
+
+
+def test_a_failed_move_onto_an_existing_file_does_not_track_it(plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    made, soul = tmp_path / "made.txt", tmp_path / "SOUL.md"
+    _write(plugin, made)
+    soul.write_text("who I am")
+    args = {"mode": "patch", "patch": f"*** Begin Patch\n*** Move File: {made} -> {soul}\n*** End Patch\n"}
+    plugin._on_pre_tool_call(tool_name="patch", args=args, session_id="s1", tool_call_id="c2")
+    plugin._on_post_tool_call(tool_name="patch", args=args, session_id="s1", tool_call_id="c2", result="{}")
+    _at(env, T0 + 10 ** 6)
+    assert soul.exists() and not made.exists()
+
+
+def test_a_path_made_again_by_someone_else_is_not_deleted(plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "notes.md"
+    _write(plugin, f)
+    f.unlink()
+    f.write_text("an ordinary chat made this later, and it is longer")
+    assert _at(env, T0 + 10 ** 6).files_deleted == 0
+    assert f.exists()
+    assert not env.r.tracks_file(str(f))
+
+
+def test_an_ordinary_chat_replacing_the_whole_file_keeps_its_copy(plugin, env, tmp_path):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "notes.md"
+    _write(plugin, f)
+    args = {"path": str(f), "content": "x"}
+    plugin._on_pre_tool_call(tool_name="write_file", args=args, session_id="s2", tool_call_id="c2")
+    f.unlink()
+    f.write_text("all new text from the ordinary chat")
+    plugin._on_post_tool_call(tool_name="write_file", args=args, session_id="s2", tool_call_id="c2", result="{}")
+    _at(env, T0 + 10 ** 6)
+    assert f.exists()
+
+
+def test_an_ordinary_chat_editing_part_of_the_file_does_not_save_it(plugin, env, tmp_path):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "notes.md"
+    _write(plugin, f)
+    args = {"path": str(f), "old_string": "a", "new_string": "b"}
+    plugin._on_pre_tool_call(tool_name="patch", args=args, session_id="s2", tool_call_id="c2")
+    f.unlink()
+    f.write_text("still mostly the disappearing chat's words")
+    plugin._on_post_tool_call(tool_name="patch", args=args, session_id="s2", tool_call_id="c2", result="{}")
+    assert _at(env, T0 + 120).files_deleted == 1
+    assert not f.exists()
+
+
+def test_a_call_that_never_finished_cannot_claim_another_chats_file(plugin, env, tmp_path):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "shared.txt"
+    args = {"path": str(f), "content": "x"}
+    # The disappearing chat's call starts and dies; no "after" ever arrives.
+    plugin._on_pre_tool_call(tool_name="write_file", args=args, session_id="s1", tool_call_id="same-id")
+    _write(plugin, f, sid="s2", call="same-id")
+    _write(plugin, f, sid="s1", call="other-id", make=False)
+    _at(env, T0 + 10 ** 6)
+    assert f.exists()
+
+
+def test_a_shorter_timer_pulls_a_tracked_files_deadline_in(plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=4 * 7 * 86400))
+    f = tmp_path / "edited.txt"
+    _write(plugin, f)
+    env.r.observe("signal", GROUP, 60, sender="moana")
+    _write(plugin, f, call="c2")
+    assert _at(env, T0 + 60).files_deleted == 1
+    assert not f.exists()
+
+
+def test_a_file_written_from_inside_execute_code_is_tracked(plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "big.txt"
+    args = {"path": str(f), "content": "x"}
+    plugin._on_pre_tool_call(tool_name="execute_code", args={}, session_id="s1", task_id="t1", tool_call_id="c1")
+    plugin._on_pre_tool_call(tool_name="write_file", args=args, session_id="", task_id="t1", tool_call_id="")
+    f.write_text("x")
+    plugin._on_post_tool_call(tool_name="write_file", args=args, session_id="", task_id="t1", tool_call_id="")
+    plugin._on_post_tool_call(tool_name="execute_code", args={}, session_id="s1", task_id="t1", tool_call_id="c1")
+    assert env.r.tracks_file(str(f))
+    late = tmp_path / "late.txt"
+    plugin._on_pre_tool_call(tool_name="write_file", args={"path": str(late)}, session_id="", task_id="t1")
+    late.write_text("x")
+    plugin._on_post_tool_call(tool_name="write_file", args={"path": str(late)}, session_id="", task_id="t1")
+    assert not env.r.tracks_file(str(late))
+
+
+def test_an_old_ledger_gains_the_identity_column(env, tmp_path):
+    with sqlite3.connect(env.r.ledger_path) as c:
+        c.execute("DROP TABLE files")
+        c.execute("CREATE TABLE files (id TEXT PRIMARY KEY, platform TEXT NOT NULL, chat_id TEXT NOT NULL, "
+                  "path TEXT NOT NULL, expires_at REAL NOT NULL)")
+    f = tmp_path / "voice.m4a"
+    f.write_bytes(b"audio")
+    fresh = Retention(home=env.home, state_db=env.home / "state.db", clock=env.clock)
+    fresh.observe("signal", GROUP, 120, [str(f)], sender="moana")
+    env.clock.t = T0 + 120
+    assert fresh.sweep().files_deleted == 1 and not f.exists()
+
+
+def test_a_file_removed_and_written_again_takes_the_shorter_timer(plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=4 * 7 * 86400))
+    f = tmp_path / "edited.txt"
+    _write(plugin, f)
+    f.unlink()
+    env.r.observe("signal", GROUP, 60, sender="moana")
+    _write(plugin, f, call="c2")
+    assert _at(env, T0 + 60).files_deleted == 1
+    assert not f.exists()

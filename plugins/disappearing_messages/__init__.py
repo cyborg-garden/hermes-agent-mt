@@ -15,6 +15,7 @@ Hooks:
     chat; memory is shared across chats and cannot expire with one of them.
   * ``pre_tool_call`` + ``post_tool_call`` — when ``write_file`` or ``patch``
     creates a file in a disappearing chat, put that file on the chat's timer.
+    That includes calls made from inside ``execute_code``.
 A background thread sweeps every ``DISAPPEARING_SWEEP_SECONDS`` (default 30).
 
 Limits, stated plainly: this deletes our copies on this host. It cannot reach
@@ -51,9 +52,15 @@ _init_lock = threading.Lock()
 _stop = threading.Event()
 _filter: Optional["RedactFilter"] = None
 _gateway_ref: Optional["weakref.ReferenceType"] = None
-# tool call -> (platform, chat_id, [(path, moved_from)]) between the two tool hooks
-_pending_writes: Dict[str, Tuple[str, str, List[Tuple[str, Optional[str]]]]] = {}
+# (session, tool call) -> (platform, chat_id, steps) between the two tool hooks.
+# platform and chat_id are None when the call came from a chat with no timer.
+_pending_writes: Dict[Tuple[str, str], Tuple[Optional[str], Optional[str], List[Tuple[str, str, Optional[str]]]]] = {}
 _pending_lock = threading.Lock()
+# Tools called from inside one of these arrive without a session id, only the
+# task id of the call that started them.
+NESTING_TOOLS = {"execute_code"}
+# task id -> session id, while a nesting tool runs
+_task_sessions: Dict[str, str] = {}
 SWEEPER_THREAD_NAME = "disappearing-sweeper"
 
 
@@ -190,7 +197,13 @@ def _on_pre_gateway_dispatch(event: Any = None, gateway: Any = None, session_sto
 
 
 _ADD_RE = re.compile(r"^\*\*\*\s*Add\s+File:\s*(.+)$", re.MULTILINE)
+_UPDATE_RE = re.compile(r"^\*\*\*\s*Update\s+File:\s*(.+)$", re.MULTILINE)
 _MOVE_RE = re.compile(r"^\*\*\*\s*Move\s+File:\s*(.+?)\s*->\s*(.+)$", re.MULTILINE)
+
+# What a file-tool call may do to one path.
+NEW, TOUCH, MOVE = "new", "touch", "move"
+# (what, path, moved_from)
+_Step = Tuple[str, str, Optional[str]]
 
 
 def _resolve_written(path: str, task_id: str) -> Optional[str]:
@@ -207,66 +220,104 @@ def _resolve_written(path: str, task_id: str) -> Optional[str]:
         return str(p) if p.is_absolute() else None
 
 
-def _write_targets(args: Dict[str, Any], task_id: str) -> List[Tuple[str, Optional[str]]]:
-    """(path, moved_from) for each file this call may create."""
-    found: List[Tuple[str, Optional[str]]] = []
+def _write_targets(tool_name: str, args: Dict[str, Any], task_id: str) -> List[Tuple[str, Optional[str], bool]]:
+    """(path, moved_from, replaces_everything) for each file this call may write."""
+    found: List[Tuple[str, Optional[str], bool]] = []
     if args.get("path"):
-        found.append((str(args["path"]), None))
+        found.append((str(args["path"]), None, tool_name == "write_file"))
     text = args.get("patch")
-    if str(args.get("mode") or "") == "patch" and isinstance(text, str):
-        found += [(m.group(1).strip(), None) for m in _ADD_RE.finditer(text)]
-        found += [(m.group(2).strip(), m.group(1).strip()) for m in _MOVE_RE.finditer(text)]
-    out: List[Tuple[str, Optional[str]]] = []
-    for path, source in found:
+    if tool_name == "patch" and str(args.get("mode") or "") == "patch" and isinstance(text, str):
+        found += [(m.group(1).strip(), None, False) for m in _ADD_RE.finditer(text)]
+        found += [(m.group(1).strip(), None, False) for m in _UPDATE_RE.finditer(text)]
+        found += [(m.group(2).strip(), m.group(1).strip(), False) for m in _MOVE_RE.finditer(text)]
+    out: List[Tuple[str, Optional[str], bool]] = []
+    for path, source, whole in found:
         resolved = _resolve_written(path, task_id)
         if resolved:
-            out.append((resolved, _resolve_written(source, task_id) if source else None))
+            out.append((resolved, _resolve_written(source, task_id) if source else None, whole))
     return out
 
 
-def _write_key(session_id: str, tool_call_id: str, tool_name: str) -> str:
-    return tool_call_id or f"{session_id}:{tool_name}"
+def _session_for(session_id: str, task_id: str) -> str:
+    if session_id:
+        return session_id
+    with _pending_lock:
+        return _task_sessions.get(task_id or "", "")
+
+
+def _write_key(session_id: str, tool_call_id: str, tool_name: str) -> Tuple[str, str]:
+    # Call ids repeat across sessions (some are a hash of the call), so the
+    # session is part of the key.
+    return (session_id or "", tool_call_id or tool_name)
 
 
 def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
                      task_id: str, tool_call_id: str) -> None:
-    """Before a file tool runs: remember the files it is about to create.
+    """Before a file tool runs: work out which files will be this chat's.
 
-    Only a file that isn't there yet (or was moved from one we track) is ours
-    to delete later. A file that existed before the chat touched it is never
-    tracked, so the timer can't delete an agent's own files.
+    * A path that isn't there yet, written in a disappearing chat: a new file,
+      tracked once the tool has made it.
+    * A path we already track, edited by any chat: still tracked afterwards,
+      because it still holds the chat's text. The exception is an ordinary
+      chat replacing the whole file with ``write_file``: that is a new file
+      of its own, and the sweep leaves it alone.
+    * A tracked file moved to a path that isn't there yet: tracked at the new
+      path with the deadline it had.
+
+    A file that existed before the chat touched it is never tracked.
     """
+    session_id = _session_for(session_id, task_id)
+    key = _write_key(session_id, tool_call_id, tool_name)
+    with _pending_lock:
+        _pending_writes.pop(key, None)  # a call that never finished must not leak into this one
     r = _get()
-    owner = r.session_chat(session_id)
-    if not owner or owner[0] not in SUPPORTED_PLATFORMS or not r.is_disappearing(*owner):
-        return
-    fresh: List[Tuple[str, Optional[str]]] = []
-    for path, source in _write_targets(args, task_id):
+    owner = r.session_chat(session_id) if session_id else None
+    timed = bool(owner and owner[0] in SUPPORTED_PLATFORMS and r.is_disappearing(*owner))
+    steps: List[_Step] = []
+    for path, source, whole in _write_targets(tool_name, args, task_id):
+        exists = os.path.lexists(path)
         if source is not None:
-            if r.tracks_file(source):
-                fresh.append((path, source))
-        elif not os.path.lexists(path):
-            fresh.append((path, None))
-    if not fresh:
+            if not exists and r.tracks_file(source):
+                steps.append((MOVE, path, source))
+        elif not exists:
+            if timed:
+                steps.append((NEW, path, None))
+        elif r.tracks_file(path) and (timed or not whole):
+            steps.append((TOUCH, path, None))
+    if not steps:
         return
+    chat = owner if timed else None
     with _pending_lock:
         while len(_pending_writes) >= MAX_PENDING_WRITES:
             _pending_writes.pop(next(iter(_pending_writes)))
-        _pending_writes[_write_key(session_id, tool_call_id, tool_name)] = (owner[0], owner[1], fresh)
+        _pending_writes[key] = (chat[0] if chat else None, chat[1] if chat else None, steps)
 
 
-def _on_post_tool_call(tool_name: str = "", session_id: str = "", tool_call_id: str = "", **_: Any):
+def _on_post_tool_call(tool_name: str = "", session_id: str = "", tool_call_id: str = "",
+                       task_id: str = "", **_: Any):
+    if tool_name in NESTING_TOOLS:
+        with _pending_lock:
+            _task_sessions.pop(task_id or "", None)
+        return None
     if tool_name not in FILE_WRITE_TOOLS:
         return None
+    session_id = _session_for(session_id, task_id)
     with _pending_lock:
         pending = _pending_writes.pop(_write_key(session_id, tool_call_id, tool_name), None)
     if not pending:
         return None
-    platform, chat_id, paths = pending
-    for path, source in paths:
+    platform, chat_id, steps = pending
+    for what, path, source in steps:
         try:
-            if os.path.isfile(path):
-                _get().track_file(platform, chat_id, path, follows=source)
+            if not os.path.isfile(path) or os.path.islink(path):
+                continue
+            r = _get()
+            if what == NEW:
+                r.track_file(platform, chat_id, path)
+            elif what == TOUCH:
+                r.touch_file(path, platform, chat_id)
+            elif what == MOVE and not os.path.lexists(source):
+                r.move_file(source, path, platform, chat_id)
         except Exception:
             logger.warning("disappearing: could not put a written file on the timer", exc_info=True)
     return None
@@ -274,6 +325,13 @@ def _on_post_tool_call(tool_name: str = "", session_id: str = "", tool_call_id: 
 
 def _on_pre_tool_call(tool_name: str = "", args: Optional[Dict[str, Any]] = None,
                       session_id: str = "", task_id: str = "", tool_call_id: str = "", **_: Any):
+    if tool_name in NESTING_TOOLS:
+        if session_id and task_id:
+            with _pending_lock:
+                while len(_task_sessions) >= MAX_PENDING_WRITES:
+                    _task_sessions.pop(next(iter(_task_sessions)))
+                _task_sessions[task_id] = session_id
+        return None
     if tool_name in FILE_WRITE_TOOLS:
         try:
             _note_file_write(tool_name, args or {}, session_id, task_id, tool_call_id)

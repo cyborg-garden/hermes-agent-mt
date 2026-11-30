@@ -113,7 +113,8 @@ CREATE TABLE IF NOT EXISTS files (
     platform   TEXT NOT NULL,
     chat_id    TEXT NOT NULL,
     path       TEXT NOT NULL,
-    expires_at REAL NOT NULL
+    expires_at REAL NOT NULL,
+    ident      TEXT               -- which file this was, for files the agent wrote
 );
 CREATE INDEX IF NOT EXISTS files_expiry ON files (expires_at);
 CREATE TABLE IF NOT EXISTS signal_cli_files (
@@ -179,6 +180,8 @@ class Retention:
         conn = self._ledger()
         try:
             conn.executescript(_LEDGER_SCHEMA)
+            if "ident" not in {r[1] for r in conn.execute("PRAGMA table_info(files)")}:
+                conn.execute("ALTER TABLE files ADD COLUMN ident TEXT")  # ledger from before 0.2.0
             if conn.execute("SELECT COUNT(*) FROM watermarks").fetchone()[0] == 0:
                 hi = self._global_max_id()
                 conn.execute(
@@ -381,34 +384,26 @@ class Retention:
             conn.close()
         return ttl
 
-    def track_file(self, platform: str, chat_id: str, path: str, follows: Optional[str] = None) -> bool:
-        """Put a file the agent wrote for this chat on the chat's timer.
+    @staticmethod
+    def file_ident(path: str) -> Optional[str]:
+        """Which file is at ``path`` right now, or None if there is none.
 
-        The clock starts now, when the file was written. A path already tracked
-        keeps its deadline, so writing it again never extends it. ``follows``
-        is the path this file was moved from: it keeps that file's deadline.
+        A path can be removed and made again by someone else. The sweep only
+        deletes a written file while it is still the one that was recorded.
         """
-        ttl = self.current_ttl(platform, chat_id)
-        if not ttl or ttl <= 0:
-            return False
-        deadline = self.clock() + ttl - early_margin(ttl)
+        try:
+            st = os.stat(path, follow_symlinks=False)
+        except OSError:
+            return None
+        return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
+
+    def _file_tx(self, work: Callable[[sqlite3.Connection], bool]) -> bool:
         conn = self._ledger()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            if conn.execute("SELECT 1 FROM files WHERE path=? LIMIT 1", (str(path),)).fetchone():
-                conn.execute("COMMIT")
-                return True
-            if follows:
-                row = conn.execute(
-                    "SELECT MIN(expires_at) FROM files WHERE path=?", (str(follows),)
-                ).fetchone()
-                if row and row[0] is not None:
-                    deadline = min(deadline, float(row[0]))
-            conn.execute(
-                "INSERT INTO files (id, platform, chat_id, path, expires_at) VALUES (?,?,?,?,?)",
-                (uuid.uuid4().hex, platform, chat_id, str(path), deadline),
-            )
+            done = work(conn)
             conn.execute("COMMIT")
+            return done
         except BaseException:
             try:
                 conn.execute("ROLLBACK")
@@ -417,7 +412,91 @@ class Retention:
             raise
         finally:
             conn.close()
-        return True
+
+    def _new_deadline(self, platform: Optional[str], chat_id: Optional[str]) -> Optional[float]:
+        """Deadline for something written now in this chat; None if it has no timer."""
+        if not platform or not chat_id:
+            return None
+        ttl = self.current_ttl(platform, chat_id)
+        if not ttl or ttl <= 0:
+            return None
+        return self.clock() + ttl - early_margin(ttl)
+
+    def track_file(self, platform: str, chat_id: str, path: str) -> bool:
+        """Put a file the agent just created for this chat on the chat's timer.
+
+        The clock starts now. A path that is already tracked keeps the earlier
+        of the two deadlines, so writing a file again never extends it.
+        """
+        path = str(path)
+        deadline = self._new_deadline(platform, chat_id)
+        ident = self.file_ident(path)
+        if deadline is None or ident is None:
+            return False
+
+        def work(conn: sqlite3.Connection) -> bool:
+            if conn.execute("SELECT 1 FROM files WHERE path=? LIMIT 1", (path,)).fetchone():
+                conn.execute(
+                    "UPDATE files SET ident=?, expires_at=MIN(expires_at, ?) WHERE path=?",
+                    (ident, deadline, path),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO files (id, platform, chat_id, path, expires_at, ident) VALUES (?,?,?,?,?,?)",
+                    (uuid.uuid4().hex, platform, chat_id, path, deadline, ident),
+                )
+            return True
+
+        return self._file_tx(work)
+
+    def touch_file(self, path: str, platform: Optional[str] = None, chat_id: Optional[str] = None) -> bool:
+        """A tracked file was changed in place: keep tracking the file now at ``path``.
+
+        Its deadline stays, or moves earlier when the change came from a chat
+        with a shorter timer. Never later.
+        """
+        path = str(path)
+        ident = self.file_ident(path)
+        if ident is None:
+            return False
+        deadline = self._new_deadline(platform, chat_id)
+
+        def work(conn: sqlite3.Connection) -> bool:
+            if not conn.execute("SELECT 1 FROM files WHERE path=? LIMIT 1", (path,)).fetchone():
+                return False
+            conn.execute("UPDATE files SET ident=? WHERE path=?", (ident, path))
+            if deadline is not None:
+                conn.execute(
+                    "UPDATE files SET expires_at=MIN(expires_at, ?) WHERE path=?", (deadline, path)
+                )
+            return True
+
+        return self._file_tx(work)
+
+    def move_file(self, source: str, path: str, platform: Optional[str] = None,
+                  chat_id: Optional[str] = None) -> bool:
+        """A tracked file was moved: the file at its new path keeps its deadline."""
+        source, path = str(source), str(path)
+        ident = self.file_ident(path)
+        if ident is None:
+            return False
+        deadline = self._new_deadline(platform, chat_id)
+
+        def work(conn: sqlite3.Connection) -> bool:
+            row = conn.execute(
+                "SELECT platform, chat_id, MIN(expires_at) FROM files WHERE path=?", (source,)
+            ).fetchone()
+            if row is None or row[2] is None:
+                return False
+            expires = float(row[2]) if deadline is None else min(float(row[2]), deadline)
+            conn.execute("DELETE FROM files WHERE path IN (?, ?)", (source, path))
+            conn.execute(
+                "INSERT INTO files (id, platform, chat_id, path, expires_at, ident) VALUES (?,?,?,?,?,?)",
+                (uuid.uuid4().hex, row[0], row[1], path, expires, ident),
+            )
+            return True
+
+        return self._file_tx(work)
 
     def tracks_file(self, path: str) -> bool:
         conn = self._ledger()
@@ -674,9 +753,15 @@ class Retention:
         try:
             self._exchange_signal_cli(conn, now)
             due = conn.execute(
-                "SELECT id, path FROM files WHERE expires_at <= ?", (now,)
+                "SELECT id, path, ident FROM files WHERE expires_at <= ?", (now,)
             ).fetchall()
-            for fid, path in due:
+            for fid, path, ident in due:
+                # A file the agent wrote is only deleted while it is still that
+                # file. If the path was removed and made again, or overwritten
+                # by another chat, what is there now isn't ours: forget the row.
+                if ident is not None and self.file_ident(path) != ident:
+                    conn.execute("DELETE FROM files WHERE id=?", (fid,))
+                    continue
                 try:
                     Path(path).unlink(missing_ok=True)
                 except OSError:
