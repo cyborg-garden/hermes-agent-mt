@@ -123,7 +123,8 @@ RETENTION_LISTENERS: list[Any] = []
 
 
 def _notify_retention(chat_id: str, sender: str, meta: dict[str, Any]) -> None:
-    for fn in RETENTION_LISTENERS:
+    """Tell listeners about a message that starts no turn, when it left attachments behind."""
+    for fn in RETENTION_LISTENERS if meta.get("attachment_ids") else ():
         try:
             fn(chat_id, sender, meta)
         except Exception:
@@ -632,9 +633,7 @@ class SignalAdapter(BasePlatformAdapter):
             logger.debug("Signal: skipping contentless envelope from %s (%d attachments)", redact_phone(sender),
                          len(media_urls) if media_urls else 0)
             # signal-cli still saved any attachment the adapter did not take: let retention know.
-            meta = _retention_meta(data_message, envelope_data.get("timestamp", 0))
-            if meta["attachment_ids"]:
-                _notify_retention(chat_id, sender, meta)
+            _notify_retention(chat_id, sender, _retention_meta(data_message, envelope_data.get("timestamp", 0)))
             return
         source = self.build_source(
             chat_id=chat_id,

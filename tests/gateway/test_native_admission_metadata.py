@@ -119,11 +119,40 @@ async def test_native_codec_closed_metadata_contract_and_reply_expected(tmp_path
     finally:
         authority.db.close()
     # Closed producer matrix: no other adapter stamps MessageEvent.metadata on ordinary inbound,
-    # so the WhatsApp keys above are the whole contract. A new producer must extend it here.
+    # so the WhatsApp keys above and Signal's retention facts (tested below) are the whole
+    # contract. A new producer must extend it here.
     producers = set()
     for path in [*REPO.glob('gateway/platforms/**/*.py'), *REPO.glob('plugins/platforms/**/*.py')]:
         for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
             if (isinstance(node, ast.Call) and getattr(node.func, 'id', getattr(node.func, 'attr', '')) == 'MessageEvent'
                     and any(k.arg == 'metadata' for k in node.keywords)):
                 producers.add(path.relative_to(REPO).as_posix())
-    assert producers == {'plugins/platforms/whatsapp/adapter.py'}, producers
+    assert producers == {'plugins/platforms/whatsapp/adapter.py', 'plugins/platforms/signal/adapter.py'}, producers
+
+
+@pytest.mark.asyncio
+async def test_signal_retention_facts_cross_native_admission(tmp_path, monkeypatch):
+    from plugins.platforms.signal.adapter import SignalAdapter
+    sender = '00000000-0000-0000-0000-000000000002'
+    monkeypatch.setenv('SIGNAL_ALLOWED_USERS', sender)
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / 'sessions'))
+    adapter = SignalAdapter(PlatformConfig(enabled=True, extra={'http_url': 'http://localhost:8080',
+                                                                'account': '+10000000000'}))
+    runner.adapters = {Platform.SIGNAL: adapter}
+    authority = await initialize_session_authority(runner, profile_id='default', instance_id='codec')
+    try:
+        event = MessageEvent(text='hello', source=adapter.build_source(chat_id=sender, user_id=sender, chat_type='dm'),
+                             message_id='s1')
+        facts = {'expires_in_seconds': 3600, 'timestamp_ms': 1750000000000, 'attachment_ids': ['fakeAttachment001']}
+        for kept in (facts, {**facts, 'expires_in_seconds': None}, {'expires_in_seconds': 0}):
+            restored = restore_native(snapshot_native(runner, replace(event, metadata={'signal': kept})))
+            assert restored.metadata == {'signal': kept}
+        refused = [{'signal': {**facts, 'text': 'hello'}}, {'signal': facts, 'arbitrary': 1}, {'signal': 'x'},
+                   {'signal': {'expires_in_seconds': True}}, {'signal': {'expires_in_seconds': -1}},
+                   {'signal': {'attachment_ids': ['a', 1]}}, {'signal': {'attachment_ids': ['x' * 129]}},
+                   {'whatsapp_from_owner': True}]
+        for metadata in refused:
+            with pytest.raises(RuntimeStoreError, match='invalid_params'):
+                snapshot_native(runner, replace(event, metadata=metadata))
+    finally:
+        authority.db.close()

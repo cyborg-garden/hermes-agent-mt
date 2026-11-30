@@ -1719,39 +1719,6 @@ def _is_cross_sender_with_discord_bot(a: Any, b: Any) -> bool:
     return str(getattr(sa, "user_id", "")) != str(getattr(sb, "user_id", "")) or _bot(sa) != _bot(sb)
 
 
-def _merge_retention_metadata(existing: Any, incoming: Any) -> None:
-    """Keep the shortest disappearing-message timer (and every attachment id) when two events
-    merge, so whatever is merged lasts no longer than its shortest timer."""
-    try:
-        inc = getattr(incoming, "metadata", None) or {}
-        ex = getattr(existing, "metadata", None)
-        if ex is None:
-            existing.metadata = ex = {}
-        for platform, meta in inc.items():
-            if not isinstance(meta, dict) or "expires_in_seconds" not in meta:
-                continue
-            cur = ex.setdefault(platform, {})
-            if not isinstance(cur, dict):
-                continue
-            a, b = cur.get("expires_in_seconds"), meta.get("expires_in_seconds")
-            positives = [v for v in (a, b) if isinstance(v, int) and v > 0]
-            if positives:
-                cur["expires_in_seconds"] = min(positives)
-            elif "expires_in_seconds" in cur and a is not None and b is not None:
-                cur["expires_in_seconds"] = 0
-            else:
-                # Either side unknown: report unknown, so a plugin keeps the chat's existing
-                # timer instead of treating it as off.
-                cur["expires_in_seconds"] = b if "expires_in_seconds" not in cur else None
-            cur.setdefault("timestamp_ms", meta.get("timestamp_ms"))
-            ids = list(cur.get("attachment_ids") or [])
-            ids += [i for i in (meta.get("attachment_ids") or []) if i not in ids]
-            if ids:
-                cur["attachment_ids"] = ids
-    except Exception:
-        logger.debug("could not merge retention metadata", exc_info=True)
-
-
 def merge_pending_message_event(pending_messages: dict[str, MessageEvent], session_key: str,
                                 event: MessageEvent, *, merge_text: bool = False) -> None:
     """Store or merge a pending event: photo bursts/albums merge into the queued event so the next
@@ -1787,7 +1754,6 @@ def merge_pending_message_event(pending_messages: dict[str, MessageEvent], sessi
         # A photo burst always absorbs; otherwise merge only when media is involved on either
         # side. Captions merge in every absorbing case.
         if both_photo or existing.media_urls or incoming_has_media:
-            _merge_retention_metadata(existing, event)
             if both_photo or incoming_has_media:
                 existing.extend_media(event)
                 existing.media_text_inlined.extend(incoming_inline_flags)
@@ -1806,7 +1772,6 @@ def merge_pending_message_event(pending_messages: dict[str, MessageEvent], sessi
             return
         both_text = existing_type == MessageType.TEXT and event.message_type == MessageType.TEXT
         if merge_text and both_text:
-            _merge_retention_metadata(existing, event)
             if event.text:
                 existing.text = _append_text(existing.text, event.text)
             existing.absorb_turn_input(event)
@@ -3822,7 +3787,6 @@ class BasePlatformAdapter(ABC):
             state = TextDebounceState(event=event, task=None, first_ts=now, last_ts=now)
             store[session_key] = state
         else:
-            _merge_retention_metadata(state.event, event)
             if event.text:
                 state.event.text = _append_text(state.event.text, event.text)
             state.event.absorb_reply_expected(event)

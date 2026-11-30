@@ -158,7 +158,7 @@ def test_a_failing_listener_does_not_stop_the_others(monkeypatch):
 # ------------------------------------------------- merged events keep a timer
 
 def test_merged_queued_events_keep_the_shortest_timer():
-    from gateway.platforms.base import _merge_retention_metadata
+    from gateway.platforms.event import _merge_retention_metadata
     queued = SimpleNamespace(metadata={"signal": {"expires_in_seconds": 0, "timestamp_ms": 1}})
     newer = SimpleNamespace(metadata={"signal": {"expires_in_seconds": 3600, "timestamp_ms": 2}})
     _merge_retention_metadata(queued, newer)
@@ -173,7 +173,7 @@ def test_merged_queued_events_keep_the_shortest_timer():
 
 
 def test_merged_events_keep_every_attachment_id():
-    from gateway.platforms.base import _merge_retention_metadata
+    from gateway.platforms.event import _merge_retention_metadata
     a = SimpleNamespace(metadata={"signal": {"expires_in_seconds": 60, "attachment_ids": ["one"]}})
     _merge_retention_metadata(
         a, SimpleNamespace(metadata={"signal": {"expires_in_seconds": 60, "attachment_ids": ["two", "one"]}}))
@@ -181,7 +181,7 @@ def test_merged_events_keep_every_attachment_id():
 
 
 def test_merge_leaves_events_without_a_timer_alone():
-    from gateway.platforms.base import _merge_retention_metadata
+    from gateway.platforms.event import _merge_retention_metadata
     a = SimpleNamespace(metadata={"other": {"flag": True}})
     _merge_retention_metadata(a, SimpleNamespace(metadata={"other": {"flag": False}, "plain": "x"}))
     assert a.metadata == {"other": {"flag": True}}

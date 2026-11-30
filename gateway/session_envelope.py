@@ -34,7 +34,26 @@ _WHATSAPP_METADATA = frozenset({'whatsapp_native_type', 'whatsapp_native', 'what
 _WHATSAPP_NATIVE_KEYS = frozenset({'video', 'audio', 'sticker', 'location', 'contact', 'contacts',
                                    'reaction', 'poll', 'pollUpdate'})
 _WHATSAPP_NATIVE_MAX_BYTES = 16 * 1024
+# Signal stamps content-free retention facts (``SignalAdapter._handle_envelope``): the chat's
+# disappearing-message timer and the attachment ids, so a merged or replayed turn keeps its timer.
+_SIGNAL_RETENTION_KEYS = frozenset({'expires_in_seconds', 'timestamp_ms', 'attachment_ids'})
+_SIGNAL_MAX_ATTACHMENT_IDS = 256
 _MEDIA_FIELDS = ('media_urls', 'media_types', 'media_text_inlined', 'media_filenames')
+
+
+def _signal_metadata(metadata):
+    """Signal's retention facts when they hold nothing but a timer, a timestamp and attachment
+    ids; ``None`` refuses the event."""
+    facts = metadata.get('signal')
+    if set(metadata) != {'signal'} or not isinstance(facts, dict) or not set(facts) <= _SIGNAL_RETENTION_KEYS:
+        return None
+    ids = facts.get('attachment_ids', [])
+    numbers = (facts.get('expires_in_seconds'), facts.get('timestamp_ms'))
+    if (any(n is not None and (type(n) is not int or n < 0) for n in numbers) or not isinstance(ids, list)
+            or len(ids) > _SIGNAL_MAX_ATTACHMENT_IDS
+            or not all(isinstance(i, str) and 0 < len(i) <= 128 for i in ids)):
+        return None
+    return {'signal': deepcopy(facts)}
 
 
 def _native_metadata(event):
@@ -43,6 +62,8 @@ def _native_metadata(event):
     metadata = event.metadata
     if not metadata:
         return {}
+    if isinstance(metadata, dict) and event.source.platform.value == 'signal':
+        return _signal_metadata(metadata)
     if (not isinstance(metadata, dict) or event.source.platform.value != 'whatsapp'
             or not set(metadata) <= _WHATSAPP_METADATA):
         return None
