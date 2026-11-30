@@ -94,8 +94,9 @@ among them.
   - A written file is only deleted while it still holds what the bot wrote
     (checked by a hash of the content). Touching it, copying it back from a
     backup or moving the volume doesn't save it. If the path is removed and
-    made again by something else, the file now there isn't the chat's and is
-    kept.
+    made again by something else with different content, the file now there
+    isn't the chat's and is kept. A file there with exactly the same bytes is
+    treated as the chat's and deleted.
   - A file that can't be read at its deadline is tried again every sweep.
 - Session snapshot files and request dumps for the chat.
 - The session title, which is written from the conversation.

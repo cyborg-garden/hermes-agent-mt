@@ -877,7 +877,7 @@ def _write(plugin, path, sid="s1", call="c1", tool="write_file", make=True, **ex
     assert plugin._on_pre_tool_call(tool_name=tool, args=args, session_id=sid, tool_call_id=call) is None
     if make:
         path.write_text("corrected transcript")
-    plugin._on_post_tool_call(tool_name=tool, args=args, session_id=sid, tool_call_id=call, result="{}")
+    plugin._on_post_tool_call(tool_name=tool, args=args, session_id=sid, tool_call_id=call, status="ok")
 
 
 def test_a_file_the_agent_writes_goes_on_the_chats_timer(plugin, env, tmp_path):
@@ -1080,13 +1080,13 @@ def test_a_file_written_from_inside_execute_code_is_tracked(plugin, env, tmp_pat
     plugin._on_pre_tool_call(tool_name="execute_code", args={}, session_id="s1", task_id="t1", tool_call_id="c1")
     plugin._on_pre_tool_call(tool_name="write_file", args=args, session_id="", task_id="t1", tool_call_id="")
     f.write_text("x")
-    plugin._on_post_tool_call(tool_name="write_file", args=args, session_id="", task_id="t1", tool_call_id="")
+    plugin._on_post_tool_call(tool_name="write_file", args=args, session_id="", task_id="t1", tool_call_id="", status="ok")
     plugin._on_post_tool_call(tool_name="execute_code", args={}, session_id="s1", task_id="t1", tool_call_id="c1")
     assert env.r.tracks_file(str(f))
     late = tmp_path / "late.txt"
     plugin._on_pre_tool_call(tool_name="write_file", args={"path": str(late)}, session_id="", task_id="t1")
     late.write_text("x")
-    plugin._on_post_tool_call(tool_name="write_file", args={"path": str(late)}, session_id="", task_id="t1")
+    plugin._on_post_tool_call(tool_name="write_file", args={"path": str(late)}, session_id="", task_id="t1", status="ok")
     assert not env.r.tracks_file(str(late))
 
 
@@ -1361,7 +1361,7 @@ def test_a_busy_ledger_before_the_write_does_not_lose_a_new_file(plugin, env, tm
         m.setattr(env.r, "forget_file", busy)
         plugin._on_pre_tool_call(tool_name="write_file", args=args, session_id="s1", tool_call_id="c1")
     f.write_text("secret")
-    plugin._on_post_tool_call(tool_name="write_file", args=args, session_id="s1", tool_call_id="c1")
+    plugin._on_post_tool_call(tool_name="write_file", args=args, session_id="s1", tool_call_id="c1", status="ok")
     assert _at(env, T0 + 120).files_deleted == 1
 
 
@@ -1510,3 +1510,32 @@ def test_a_patch_the_parser_rejects_tracks_nothing(plugin, env, tmp_path):
     f.write_text("x")
     plugin._on_post_tool_call(tool_name="patch", args=args, session_id="s1", tool_call_id="c1", status="ok")
     assert not env.r.tracks_file(str(f))
+
+
+def test_an_edit_of_part_of_a_file_can_never_make_it_the_chats(plugin, env, tmp_path):
+    """Before-hooks for a whole batch run before any tool does, so a path can be
+    empty when an edit is checked and hold an older file by the time it runs."""
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    old, new = tmp_path / "old.txt", tmp_path / "new.txt"
+    old.write_text("here before the chat\n")
+    args = {"path": str(new), "old_string": "before", "new_string": "BEFORE"}
+    plugin._on_pre_tool_call(tool_name="patch", args=args, session_id="s1", tool_call_id="c2")
+    old.rename(new)  # another call in the same batch moved it here
+    new.write_text("here BEFORE the chat\n")
+    plugin._on_post_tool_call(tool_name="patch", args=args, session_id="s1", tool_call_id="c2", status="ok")
+    _at(env, T0 + 10 ** 6)
+    assert new.exists()
+
+
+@pytest.mark.parametrize("status", ["error", "blocked", "cancelled", "timeout", None])
+def test_a_write_the_tool_did_not_report_as_done_tracks_nothing(plugin, env, tmp_path, status):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "f.txt"
+    args = {"path": str(f), "content": "x"}
+    plugin._on_pre_tool_call(tool_name="write_file", args=args, session_id="s1", tool_call_id="c1")
+    f.write_text("put here by something else")
+    plugin._on_post_tool_call(tool_name="write_file", args=args, session_id="s1", tool_call_id="c1", status=status)
+    _at(env, T0 + 10 ** 6)
+    assert f.exists()

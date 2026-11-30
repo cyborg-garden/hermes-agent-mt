@@ -215,8 +215,14 @@ def _resolve_written(path: str, task_id: str) -> Optional[str]:
         return str(p) if p.is_absolute() else None
 
 
-def _write_targets(tool_name: str, args: Dict[str, Any], task_id: str) -> List[str]:
-    """The files this call writes in place, or [] when we don't follow the call.
+def _write_targets(tool_name: str, args: Dict[str, Any], task_id: str) -> List[Tuple[str, bool]]:
+    """(path, does this call write the whole file) for each file the call writes
+    in place, or [] when we don't follow the call.
+
+    Only a call that writes the whole file (``write_file``, an Add header) can
+    create one. An edit of part of a file can't, so if a file turns up at a
+    path such a call found empty, something else put it there and it isn't
+    the chat's.
 
     Followed: ``write_file``, a ``patch`` on one path, and a multi-file patch
     made only of Add and Update headers. Each of those writes new text at the
@@ -230,7 +236,7 @@ def _write_targets(tool_name: str, args: Dict[str, Any], task_id: str) -> List[s
     check still protects every file it touches: one whose content changed is
     no longer deleted.
     """
-    paths: List[str] = []
+    paths: List[Tuple[str, bool]] = []
     if tool_name == "patch" and str(args.get("mode") or "") == "patch":
         text = args.get("patch")
         if not isinstance(text, str):
@@ -242,15 +248,16 @@ def _write_targets(tool_name: str, args: Dict[str, Any], task_id: str) -> List[s
             return []
         if error or any(op.operation not in (OperationType.ADD, OperationType.UPDATE) for op in operations):
             return []
-        paths = [str(op.file_path) for op in operations]
+        paths = [(str(op.file_path), op.operation is OperationType.ADD) for op in operations]
     elif args.get("path"):
-        paths = [str(args["path"])]
-    out: List[str] = []
-    for path in paths:
+        paths = [(str(args["path"]), tool_name == "write_file")]
+    out: Dict[str, bool] = {}
+    for path, whole in paths:
         resolved = _resolve_written(path, task_id)
-        if resolved and resolved not in out:
-            out.append(resolved)
-    return out
+        if resolved:
+            # Named twice: only "whole" if every mention writes the whole file.
+            out[resolved] = whole and out.get(resolved, True)
+    return list(out.items())
 
 
 def _session_for(session_id: str, task_id: str) -> str:
@@ -271,8 +278,8 @@ def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
     """Before a file tool runs: work out what the call will do to our records.
 
     In a disappearing chat:
-      * a path that isn't there yet is a new file, tracked once the tool has
-        made it;
+      * a path that isn't there yet, which this call writes in full, is a new
+        file, tracked once the tool reports it made it;
       * a file we already track stays tracked after the edit.
     In an ordinary chat:
       * writing to a file we track makes it that chat's own: we stop tracking
@@ -292,7 +299,7 @@ def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
     owner = r.session_chat(session_id) if session_id else None
     timed = bool(owner and owner[0] in SUPPORTED_PLATFORMS and r.is_disappearing(*owner))
     steps: List[_Step] = []
-    for path in _write_targets(tool_name, args, task_id):
+    for path, whole in _write_targets(tool_name, args, task_id):
         exists = os.path.lexists(path)
         try:
             if not exists:
@@ -302,7 +309,7 @@ def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
         except Exception:
             logger.warning("disappearing: could not read the ledger for a file write", exc_info=True)
         # Decided without the ledger, so a busy ledger can't leave a new file untracked.
-        if not exists and timed:
+        if not exists and timed and whole:
             steps.append((NEW, path))
     if not steps:
         return
@@ -340,7 +347,10 @@ def _on_post_tool_call(tool_name: str = "", session_id: str = "", tool_call_id: 
             if not os.path.isfile(path) or os.path.islink(path):
                 continue
             if what == NEW:
-                r.track_file(platform, chat_id, path)
+                # Only when the tool says it wrote the file: after a refused or
+                # failed write, whatever is at the path came from somewhere else.
+                if status == "ok":
+                    r.track_file(platform, chat_id, path)
             elif what == TOUCH:
                 r.touch_file(path, platform, chat_id)
         except Exception:
