@@ -1686,3 +1686,17 @@ def test_a_differently_cased_name_in_a_patch_we_do_not_follow_still_releases(plu
     plugin._on_pre_tool_call(tool_name="patch", args=_patch(f"*** Delete File: {tmp_path / 'DRAFT.txt'}"),
                              session_id="s1", tool_call_id="d")
     assert not env.r.tracks_file(str(mine))
+
+
+def test_naming_a_folder_in_a_patch_we_do_not_follow_releases_what_is_inside(plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    d = tmp_path / "d"
+    d.mkdir()
+    inside, beside = d / "draft.txt", tmp_path / "d-other.txt"
+    _write(plugin, inside)
+    _write(plugin, beside, call="c2")
+    plugin._on_pre_tool_call(tool_name="patch", args=_patch(f"*** Move File: {tmp_path / 'x.txt'} -> {d}"),
+                             session_id="s1", tool_call_id="m")
+    assert not env.r.tracks_file(str(inside))
+    assert env.r.tracks_file(str(beside))
