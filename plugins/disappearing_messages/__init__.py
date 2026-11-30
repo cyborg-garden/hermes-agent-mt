@@ -303,10 +303,12 @@ def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
         file, tracked once the tool reports it made it;
       * a file we already track stays tracked after the edit.
     In an ordinary chat:
-      * writing to a file we track makes it that chat's own: we stop tracking
-        it once the tool reports success, so the timer can never delete an
-        ordinary chat's work. A write that failed, was blocked, cancelled or
-        timed out leaves the file on the timer.
+      * writing to a file makes it that chat's own: once the tool reports
+        success we stop tracking whatever written file is at the path, so the
+        timer can never delete an ordinary chat's work. This is decided when
+        the write lands, not before, because a disappearing chat's write to
+        the same path can be recorded in between. A write that failed, was
+        blocked, cancelled or timed out leaves the file on the timer.
 
     A file that existed before a disappearing chat touched it is never
     tracked. "Track" always means the file at the path still holds what we
@@ -332,10 +334,15 @@ def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
         try:
             if not exists:
                 r.forget_file(path)  # nothing is there: any row for it is left over
-            elif r.tracks_file(path):
-                steps.append((TOUCH if timed else RELEASE, path, expected))
+            elif timed and r.tracks_file(path):
+                steps.append((TOUCH, path, expected))
         except Exception:
             logger.warning("disappearing: could not read the ledger for a file write", exc_info=True)
+        # An ordinary chat's write always lets go of the path when it lands,
+        # tracked right now or not: a disappearing chat's write to the same
+        # path may be recorded while this one is still waiting its turn.
+        if not timed:
+            steps.append((RELEASE, path, None))
         # Decided without the ledger, so a busy ledger can't leave a new file untracked.
         if not exists and timed and expected is not None:
             steps.append((NEW, path, expected))

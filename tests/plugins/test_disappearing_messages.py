@@ -1700,3 +1700,27 @@ def test_naming_a_folder_in_a_patch_we_do_not_follow_releases_what_is_inside(plu
                              session_id="s1", tool_call_id="m")
     assert not env.r.tracks_file(str(inside))
     assert env.r.tracks_file(str(beside))
+
+
+def test_an_ordinary_write_that_was_waiting_its_turn_still_lets_go(plugin, env, tmp_path):
+    """The ordinary chat's call is checked before the disappearing chat's write
+    is recorded, waits behind it, then overwrites it. An edit by the
+    disappearing chat must not then adopt the ordinary chat's file."""
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "plan.md"
+    first = {"path": str(f), "content": "title: draft\n"}
+    theirs = {"path": str(f), "content": "title: plan\nforty lines from the ordinary chat\n"}
+    edit = {"path": str(f), "old_string": "title", "new_string": "TITLE"}
+    plugin._on_pre_tool_call(tool_name="write_file", args=first, session_id="s1", tool_call_id="w1")
+    plugin._on_pre_tool_call(tool_name="write_file", args=theirs, session_id="s2", tool_call_id="w2")
+    f.write_text(first["content"])
+    plugin._on_post_tool_call(tool_name="write_file", args=first, session_id="s1", tool_call_id="w1", status="ok")
+    plugin._on_pre_tool_call(tool_name="patch", args=edit, session_id="s1", tool_call_id="p1")
+    f.write_text(theirs["content"])
+    plugin._on_post_tool_call(tool_name="write_file", args=theirs, session_id="s2", tool_call_id="w2", status="ok")
+    f.write_text(theirs["content"].replace("title", "TITLE"))
+    plugin._on_post_tool_call(tool_name="patch", args=edit, session_id="s1", tool_call_id="p1", status="ok")
+    _at(env, T0 + 10 ** 6)
+    assert f.exists()

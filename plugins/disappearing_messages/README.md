@@ -157,6 +157,10 @@ other chat keeps its text. Usage: `python3 scrub.py <copy.db> [<agent home>]`.
 - A subagent the bot starts has its own session and counts as an ordinary
   chat: files it creates are not tracked, and its write to a tracked file
   keeps that file.
+- When the bot rewrites its own file that has Windows line endings or a
+  byte-order mark, the file tool keeps those, so the file no longer holds
+  exactly the text the bot sent and it is kept.
+- File-writing tools from other plugins or MCP servers are not followed.
 - On a filesystem that ignores letter case, a file the bot writes again under
   a different spelling of its name is kept.
 - A tracked file whose content is changed by something other than
