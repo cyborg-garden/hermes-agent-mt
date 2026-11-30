@@ -1724,3 +1724,16 @@ def test_an_ordinary_write_that_was_waiting_its_turn_still_lets_go(plugin, env, 
     plugin._on_post_tool_call(tool_name="patch", args=edit, session_id="s1", tool_call_id="p1", status="ok")
     _at(env, T0 + 10 ** 6)
     assert f.exists()
+
+
+def test_an_ordinary_multi_file_patch_that_failed_part_way_still_lets_go(plugin, env, tmp_path):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "plan.md"
+    _write(plugin, f)
+    args = _patch(f"*** Update File: {f}", "@@", "-corrected transcript", "+theirs now",
+                  f"*** Update File: {tmp_path / 'missing.md'}", "@@", "-a", "+b")
+    plugin._on_pre_tool_call(tool_name="patch", args=args, session_id="s2", tool_call_id="p")
+    plugin._on_post_tool_call(tool_name="patch", args=args, session_id="s2", tool_call_id="p", status="error")
+    assert not env.r.tracks_file(str(f))

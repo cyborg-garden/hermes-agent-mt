@@ -198,6 +198,7 @@ def _on_pre_gateway_dispatch(event: Any = None, gateway: Any = None, session_sto
 
 # What a file-tool call may do to one path.
 NEW, TOUCH, RELEASE = "new", "touch", "release"
+ANYWAY = "anyway"  # in a RELEASE step's third slot: release whatever the tool reports
 # (what, path, ident of what the call writes there, when it writes the whole file)
 _Step = Tuple[str, str, Optional[str]]
 
@@ -323,6 +324,7 @@ def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
     timed = bool(owner and owner[0] in SUPPORTED_PLATFORMS and r.is_disappearing(*owner))
     steps: List[_Step] = []
     targets, unfollowed = _write_targets(tool_name, args, task_id)
+    multi = tool_name == "patch" and str(args.get("mode") or "") == "patch"
     if unfollowed:
         try:
             r.forget_under(unfollowed)
@@ -342,7 +344,9 @@ def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
         # tracked right now or not: a disappearing chat's write to the same
         # path may be recorded while this one is still waiting its turn.
         if not timed:
-            steps.append((RELEASE, path, None))
+            # A multi-file patch can fail part way with this file already
+            # rewritten, so for one of those the release doesn't wait for "ok".
+            steps.append((RELEASE, path, ANYWAY if multi else None))
         # Decided without the ledger, so a busy ledger can't leave a new file untracked.
         if not exists and timed and expected is not None:
             steps.append((NEW, path, expected))
@@ -373,7 +377,7 @@ def _on_post_tool_call(tool_name: str = "", session_id: str = "", tool_call_id: 
         try:
             r = _get()
             if what == RELEASE:
-                if status == "ok":
+                if status == "ok" or expected == ANYWAY:
                     r.forget_file(path, written_only=True)
                 else:
                     # Failed, blocked, cancelled or timed out: still ours unless it changed anyway.
