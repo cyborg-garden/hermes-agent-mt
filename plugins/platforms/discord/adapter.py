@@ -1191,11 +1191,12 @@ from plugins.platforms.discord.adapter_opus import load_opus_codec
 from plugins.platforms.discord.adapter_authorization import DiscordAuthorizationMixin
 from plugins.platforms.discord.adapter_slash_auth import DiscordSlashAuthMixin
 from plugins.platforms.discord.adapter_thread_titles import DiscordThreadTitlesMixin, SemanticThreadRenames
+from plugins.platforms.discord.adapter_lazy_auto_thread import DiscordLazyAutoThreadMixin
 from plugins.platforms.discord.adapter_voice_info import DiscordVoiceInfoMixin
 
 
 class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThreadTitlesMixin, DiscordVoiceInfoMixin,
-                     DiscordSlashAuthMixin, BasePlatformAdapter):
+                     DiscordSlashAuthMixin, DiscordLazyAutoThreadMixin, BasePlatformAdapter):
     """Discord bot adapter: guild/DM messages, threads, slash commands, button approvals, reactions."""
 
     MAX_MESSAGE_LENGTH = 2000
@@ -3307,14 +3308,15 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
         await asyncio.to_thread(self._record_discord_processing_start, event, emoji_ack=acked)
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
-        """Swap the in-progress reaction for final reaction and durable state."""
+        """Swap the in-progress reaction for final reaction and durable state. A turn that chose
+        silence (``NO_REPLY``) only clears 👀: a passing mention is not badged as a finished task."""
         await asyncio.to_thread(self._record_discord_processing_complete, event, outcome)
         if not self._reactions_enabled():
             return
         message = event.raw_message
         if hasattr(message, "add_reaction"):
             await self._remove_reaction(message, "👀")
-            if outcome == ProcessingOutcome.SUCCESS:
+            if outcome == ProcessingOutcome.SUCCESS and not getattr(event, "_intentional_silence", False):
                 await self._add_reaction(message, "✅")
             elif outcome == ProcessingOutcome.FAILURE:
                 await self._add_reaction(message, "❌")
@@ -4509,13 +4511,18 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
             return
         if chat_id in self._typing_tasks:
             return
+        # An auto-thread not opened yet has nowhere to type; the refresh loop retries once it opens.
+        pending = self._pending_auto_thread(chat_id)
+        if pending is not None and pending.thread is None:
+            return
+        route_channel_id = str(pending.thread.id) if pending is not None else chat_id
 
         async def _typing_loop() -> None:
             try:
                 while True:
                     try:
                         route = discord.http.Route(
-                            "POST", "/channels/{channel_id}/typing", channel_id=chat_id,
+                            "POST", "/channels/{channel_id}/typing", channel_id=route_channel_id,
                         )
                         await self._client.http.request(route)
                     except asyncio.CancelledError:
@@ -5803,6 +5810,10 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
         dying in ``int()`` as a generic send failure."""
         if isinstance(channel_id, str):
             channel_id = discord_channel_id_from_link(channel_id.strip()) or channel_id
+        pending = self._pending_auto_thread(channel_id)
+        if pending is not None:
+            # An auto-thread keyed at ingest opens on its first send (adapter_lazy_auto_thread).
+            return await self._open_pending_auto_thread(pending)
         channel = self._client.get_channel(int(channel_id))
         if not channel:
             channel = await self._client.fetch_channel(int(channel_id))
@@ -5957,6 +5968,10 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
             return False
         cleaned = re.sub(r"\s+", " ", str(name or "")).strip()
         if not cleaned:
+            return False
+        # An auto-thread not opened yet takes the rename when (if) the turn first sends; a silent
+        # turn never renames anything.
+        if self._defer_auto_thread_rename(thread_id, name, only_if_current_name):
             return False
         # Thread names are budgeted in UTF-16 code units (emoji count double) — use the UTF-16 helpers.
         from gateway.platforms.base import utf16_len, _prefix_within_utf16_limit
@@ -6670,36 +6685,14 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
             auto_thread = self._extra_or_env_flag("auto_thread", "DISCORD_AUTO_THREAD", "true", truthy=True)
             is_reply_message = getattr(message, "type", None) == discord.MessageType.reply
             if auto_thread and not skip_thread and not is_voice_linked_channel and not is_reply_message:
-                thread = await self._auto_create_thread(message)
-                if thread:
-                    parent_channel_id = str(message.channel.id)
-                    is_thread = True
-                    thread_id = str(thread.id)
-                    # Pre-seed dedup: message.create_thread() fires a second MESSAGE_CREATE for the
-                    # starter (id == thread.id, maybe type=default); mark it so it can't trigger a rerun.
-                    # Must run before the first await below: mark_async yields to the loop, and the
-                    # echo's _discord_message_admission would otherwise claim the id first.
-                    self._dedup.is_duplicate(str(thread.id))
-                    auto_threaded_channel = thread
-                    await self._threads.mark_async(thread_id)
-                else:
-                    # Auto-threading is the routing target; do NOT fall back to an inline parent-channel
-                    # reply (dumps the task into a shared channel). Surface an error and skip the run.
-                    try:
-                        # That breaks thread-first Discord workflows by dumping a new task into a shared
-                        # channel. Surface a short visible error so the user can retry once Discord
-                        # recovers, and skip agent invocation for this message. See #20243.
-                        await message.channel.send(
-                            self.warning_text(
-                                t("platform.discord.thread.auto_create_failed"),
-                                t("platform.discord.thread.auto_create_failed_generic"))
-                        )
-                    except Exception as notify_error:
-                        logger.warning(
-                            "[%s] Failed to notify user of auto-thread failure: %s", self.name,
-                            notify_error,
-                        )
-                    return False
+                # Lazy (#245): the thread opens on the turn's first send, so a silent turn leaves
+                # the channel untouched. Key the turn on the thread id it will get (the starter
+                # message's id); creation, dedup pre-seed, participation and the #20243 failure
+                # notice happen at send time (adapter_lazy_auto_thread).
+                auto_threaded_channel = self._register_pending_auto_thread(message)
+                parent_channel_id = str(message.channel.id)
+                is_thread = True
+                thread_id = str(auto_threaded_channel.id)
         referenced_attachments = []
         reference = getattr(message, "reference", None)
         resolved_reference = getattr(reference, "resolved", None) if reference else None
@@ -6811,7 +6804,8 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
         # Track participation so follow-ups in this thread don't need @mention.  An
         # observe-only message is not participation: marking on it let a bot that
         # merely watched a thread answer every later un-mentioned message there (#140).
-        if thread_id and not observe_only:
+        # A pending auto-thread is marked when it opens: a silent turn has no thread to join.
+        if thread_id and not observe_only and self._unopened_auto_thread(thread_id) is None:
             await self._threads.mark_async(thread_id)
         # Only live plain text is batched: recovery candidates are complete; coalescing would replay IDs.
         if (not recovered and msg_type == MessageType.TEXT and self._text_batch_delay_seconds > 0):

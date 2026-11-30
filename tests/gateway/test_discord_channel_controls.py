@@ -183,14 +183,14 @@ async def test_no_thread_channel_skips_auto_thread(adapter, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_auto_thread_failure_skips_agent_and_notifies_user(adapter, monkeypatch):
+async def test_auto_thread_failure_never_replies_inline_and_notifies_user(adapter, monkeypatch):
     """Auto-thread creation failure must not trigger an inline parent-channel reply.
 
     Before #20243, ``effective_channel = auto_threaded_channel or message.channel``
     silently routed the response back to the parent channel when thread creation
-    failed, breaking thread-first Discord workflows. The fix surfaces a short
-    visible error to the parent channel and skips agent invocation entirely so
-    the user can retry.
+    failed, breaking thread-first Discord workflows. The thread now opens on the
+    turn's first send (#245), so the failure surfaces there: one short visible
+    error in the parent channel, and the reply itself is never posted inline.
     """
     monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "false")
     monkeypatch.setenv("DISCORD_AUTO_THREAD", "true")
@@ -205,12 +205,18 @@ async def test_auto_thread_failure_skips_agent_and_notifies_user(adapter, monkey
     message = make_message(channel=channel, content="hello")
     await adapter._handle_message(message)
 
+    # Nothing visible happens until the agent speaks.
+    adapter._auto_create_thread.assert_not_awaited()
+    channel.send.assert_not_awaited()
+    source = adapter.handle_message.await_args.args[0].source
+
+    result = await adapter.send(source.chat_id, "the agent's reply")
+
     adapter._auto_create_thread.assert_awaited_once()
-    # Agent must NOT be invoked when the routing target failed.
-    adapter.handle_message.assert_not_awaited()
-    # User gets a visible explanation in the parent channel instead of a silent
-    # inline reply.
+    assert not result.success
+    # User gets a visible explanation in the parent channel instead of an inline reply.
     channel.send.assert_awaited_once()
+    assert "the agent's reply" not in str(channel.send.await_args)
 
 
 # ── config.py bridging ───────────────────────────────────────────────

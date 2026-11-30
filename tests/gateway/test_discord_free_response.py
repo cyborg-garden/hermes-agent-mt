@@ -408,8 +408,7 @@ async def test_discord_free_response_auto_thread_opt_in(adapter, monkeypatch):
     monkeypatch.setenv("DISCORD_FREE_RESPONSE_AUTO_THREAD", "true")
     monkeypatch.delenv("DISCORD_AUTO_THREAD", raising=False)  # default true
 
-    created_thread = FakeThread(channel_id=456, name="auto-thread")
-    adapter._auto_create_thread = AsyncMock(return_value=created_thread)
+    adapter._auto_create_thread = AsyncMock(return_value=FakeThread(channel_id=123, name="auto-thread"))
 
     message = make_message(
         channel=FakeTextChannel(channel_id=789),
@@ -418,10 +417,11 @@ async def test_discord_free_response_auto_thread_opt_in(adapter, monkeypatch):
 
     await adapter._handle_message(message)
 
-    adapter._auto_create_thread.assert_awaited_once_with(message)
+    # Routed into the thread the reply will open (the starter's id); it opens on first send (#245).
     event = adapter.handle_message.await_args.args[0]
     assert event.source.chat_type == "thread"
-    assert event.source.chat_id == "456"
+    assert event.source.chat_id == str(message.id)
+    assert adapter._unopened_auto_thread(event.source.chat_id) is not None
 
 
 @pytest.mark.asyncio
@@ -434,14 +434,13 @@ async def test_discord_no_thread_channels_wins_over_free_response_auto_thread(ad
 
     # Baseline: the opt-in alone threads this channel.
     monkeypatch.delenv("DISCORD_NO_THREAD_CHANNELS", raising=False)
-    adapter._auto_create_thread = AsyncMock(return_value=FakeThread(channel_id=456, name="t"))
+    adapter._auto_create_thread = AsyncMock(return_value=FakeThread(channel_id=123, name="t"))
     first = make_message(channel=FakeTextChannel(channel_id=789), content="threaded by opt-in")
     await adapter._handle_message(first)
-    adapter._auto_create_thread.assert_awaited_once_with(first)
+    assert adapter.handle_message.await_args.args[0].source.chat_type == "thread"
 
     # ...and listing the same channel in no_thread_channels overrides it.
     monkeypatch.setenv("DISCORD_NO_THREAD_CHANNELS", "789")
-    adapter._auto_create_thread.reset_mock()
     adapter.handle_message.reset_mock()
     await adapter._handle_message(
         make_message(channel=FakeTextChannel(channel_id=789), content="explicitly inline"),
