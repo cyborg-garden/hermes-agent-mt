@@ -5490,6 +5490,58 @@ class DiscordAdapter(BasePlatformAdapter):
             return bool(configured)
         return os.getenv("DISCORD_THREAD_REQUIRE_MENTION", "true").lower() not in {"false", "0", "no", "off"}
 
+    def _discord_reply_counts_as_mention(self) -> bool:
+        """Return whether a human's reply to this bot passes the mention gate.
+
+        When ``True`` (default), a person who replies to one of this bot's
+        messages is treated as addressing it, even when the reply's @ping is
+        switched off. When ``False``, only an explicit @mention counts.
+
+        Config: ``discord.reply_counts_as_mention`` (or env
+        ``DISCORD_REPLY_COUNTS_AS_MENTION``).
+        """
+        configured = self.config.extra.get("reply_counts_as_mention")
+        if configured is not None:
+            if isinstance(configured, str):
+                return configured.lower() not in {"false", "0", "no", "off"}
+            return bool(configured)
+        return os.getenv("DISCORD_REPLY_COUNTS_AS_MENTION", "true").lower() not in {"false", "0", "no", "off"}
+
+    def _is_human_reply_to_self(self, message: Any) -> bool:
+        """Return True when a human replies to a message this bot wrote.
+
+        Used by the require-mention gate only. It never applies to bot (or
+        webhook) authors: agents send their answers as Discord replies, so
+        counting a bot's reply as a mention would let two agents answer each
+        other without end. Bot admission keeps its own rules
+        (``DISCORD_ALLOW_BOTS``, ``bots_require_inline_mention``).
+
+        The replied-to author is read from data already on the message
+        (``reference.resolved``, then ``reference.cached_message``). A deleted
+        or unresolved reference is not fetched; it counts as not a reply to us.
+        """
+        if not self._discord_reply_counts_as_mention():
+            return False
+        if not self._client or not self._client.user:
+            return False
+        author = getattr(message, "author", None)
+        if author is None or getattr(author, "bot", False):
+            return False
+        if getattr(message, "type", None) != discord.MessageType.reply:
+            return False
+        reference = getattr(message, "reference", None)
+        if reference is None:
+            return False
+        self_id = getattr(self._client.user, "id", None)
+        if self_id is None:
+            return False
+        for attr in ("resolved", "cached_message"):
+            # DeletedReferencedMessage has no ``author``; skip to the cache.
+            target_author = getattr(getattr(reference, attr, None), "author", None)
+            if target_author is not None:
+                return getattr(target_author, "id", None) == self_id
+        return False
+
     def _discord_history_backfill(self) -> bool:
         """Return whether history backfill is enabled for shared sessions."""
         configured = self.config.extra.get("history_backfill")
@@ -6745,6 +6797,7 @@ class DiscordAdapter(BasePlatformAdapter):
         #
         # Config (all settable via discord.* in config.yaml or DISCORD_* env vars):
         #   discord.require_mention: Require @mention in server channels (default: true)
+        #   discord.reply_counts_as_mention: A human's reply to one of the bot's messages passes the mention gate (default: true)
         #   discord.free_response_channels: Channel IDs where bot responds without mention
         #   discord.ignored_channels: Channel IDs where bot NEVER responds (even when mentioned)
         #   discord.allowed_channels: If set, bot ONLY responds in these channels (whitelist)
@@ -6837,7 +6890,13 @@ class DiscordAdapter(BasePlatformAdapter):
             )
 
             if require_mention and not is_free_channel and not in_bot_thread:
-                if not self._self_is_explicitly_mentioned(message) and not mention_prefix:
+                if (
+                    not self._self_is_explicitly_mentioned(message)
+                    and not mention_prefix
+                    # A human's reply to one of our messages addresses us even
+                    # with the reply ping off. Never true for bot authors.
+                    and not self._is_human_reply_to_self(message)
+                ):
                     if self._discord_observe_unmentioned():
                         observe_only = True  # ingest as context; still no response
                     else:
@@ -9143,7 +9202,8 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
     ``DISCORD_NO_THREAD_CHANNELS``, ``DISCORD_HISTORY_BACKFILL``,
     ``DISCORD_HISTORY_BACKFILL_LIMIT``, ``DISCORD_ALLOW_MENTION_*``,
     ``DISCORD_REPLY_TO_MODE``, ``DISCORD_THREAD_REQUIRE_MENTION``,
-    ``DISCORD_BOTS_REQUIRE_INLINE_MENTION``).
+    ``DISCORD_BOTS_REQUIRE_INLINE_MENTION``,
+    ``DISCORD_REPLY_COUNTS_AS_MENTION``).
     Rather than rewrite ~50 call sites inside the adapter to read from
     ``PlatformConfig.extra`` instead, this hook keeps the existing
     env-driven model and merely owns the YAML→env translation here, next to
@@ -9158,6 +9218,8 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
         os.environ["DISCORD_REQUIRE_MENTION"] = str(discord_cfg["require_mention"]).lower()
     if "thread_require_mention" in discord_cfg and not os.getenv("DISCORD_THREAD_REQUIRE_MENTION"):
         os.environ["DISCORD_THREAD_REQUIRE_MENTION"] = str(discord_cfg["thread_require_mention"]).lower()
+    if "reply_counts_as_mention" in discord_cfg and not os.getenv("DISCORD_REPLY_COUNTS_AS_MENTION"):
+        os.environ["DISCORD_REPLY_COUNTS_AS_MENTION"] = str(discord_cfg["reply_counts_as_mention"]).lower()
     if "bots_require_inline_mention" in discord_cfg and not os.getenv("DISCORD_BOTS_REQUIRE_INLINE_MENTION"):
         os.environ["DISCORD_BOTS_REQUIRE_INLINE_MENTION"] = str(discord_cfg["bots_require_inline_mention"]).lower()
     platforms_cfg = yaml_cfg.get("platforms")
