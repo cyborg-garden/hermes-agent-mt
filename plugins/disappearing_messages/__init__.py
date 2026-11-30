@@ -215,9 +215,11 @@ def _resolve_written(path: str, task_id: str) -> Optional[str]:
         return str(p) if p.is_absolute() else None
 
 
-def _write_targets(tool_name: str, args: Dict[str, Any], task_id: str) -> List[Tuple[str, bool]]:
-    """(path, does this call write the whole file) for each file the call writes
-    in place, or [] when we don't follow the call.
+def _write_targets(tool_name: str, args: Dict[str, Any],
+                   task_id: str) -> Tuple[List[Tuple[str, bool]], List[str]]:
+    """Two lists. First: (path, does this call write the whole file) for each
+    file the call writes in place, empty when we don't follow the call.
+    Second: every file a call we don't follow names.
 
     Only a call that writes the whole file (``write_file``, an Add header) can
     create one. An edit of part of a file can't, so if a file turns up at a
@@ -232,22 +234,28 @@ def _write_targets(tool_name: str, args: Dict[str, Any], task_id: str) -> List[T
     carries a file's content to another path (or into a folder, or onto a file
     that was already there), and what ends up where depends on the order the
     tool applies the headers. Guessing wrong would put a file that was there
-    before on the timer, so nothing in such a call is tracked. The content
-    check still protects every file it touches: one whose content changed is
-    no longer deleted.
+    before on the timer, so nothing in such a call is tracked, and every
+    written file it names stops being tracked before it runs: afterwards we
+    can't say whose content is at any of those paths.
     """
     paths: List[Tuple[str, bool]] = []
     if tool_name == "patch" and str(args.get("mode") or "") == "patch":
         text = args.get("patch")
         if not isinstance(text, str):
-            return []
+            return [], []
         try:
             from tools.patch_parser import OperationType, parse_v4a_patch
             operations, error = parse_v4a_patch(text)
         except Exception:
-            return []
+            return [], []
         if error or any(op.operation not in (OperationType.ADD, OperationType.UPDATE) for op in operations):
-            return []
+            named: List[str] = []
+            for op in operations or []:
+                for raw in (op.file_path, op.new_path):
+                    resolved = _resolve_written(str(raw), task_id) if raw else None
+                    if resolved and resolved not in named:
+                        named.append(resolved)
+            return [], named
         paths = [(str(op.file_path), op.operation is OperationType.ADD) for op in operations]
     elif args.get("path"):
         paths = [(str(args["path"]), tool_name == "write_file")]
@@ -257,7 +265,7 @@ def _write_targets(tool_name: str, args: Dict[str, Any], task_id: str) -> List[T
         if resolved:
             # Named twice: only "whole" if every mention writes the whole file.
             out[resolved] = whole and out.get(resolved, True)
-    return list(out.items())
+    return list(out.items()), []
 
 
 def _session_for(session_id: str, task_id: str) -> str:
@@ -299,7 +307,13 @@ def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
     owner = r.session_chat(session_id) if session_id else None
     timed = bool(owner and owner[0] in SUPPORTED_PLATFORMS and r.is_disappearing(*owner))
     steps: List[_Step] = []
-    for path, whole in _write_targets(tool_name, args, task_id):
+    targets, unfollowed = _write_targets(tool_name, args, task_id)
+    for path in unfollowed:
+        try:
+            r.forget_file(path, written_only=True)
+        except Exception:
+            logger.warning("disappearing: could not read the ledger for a file write", exc_info=True)
+    for path, whole in targets:
         exists = os.path.lexists(path)
         try:
             if not exists:
@@ -321,7 +335,8 @@ def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
 
 
 def _on_post_tool_call(tool_name: str = "", session_id: str = "", tool_call_id: str = "",
-                       task_id: str = "", status: Optional[str] = None, **_: Any):
+                       task_id: str = "", status: Optional[str] = None,
+                       args: Optional[Dict[str, Any]] = None, **_: Any):
     if tool_name in NESTING_TOOLS:
         with _pending_lock:
             _task_sessions.pop(task_id or "", None)
@@ -350,9 +365,16 @@ def _on_post_tool_call(tool_name: str = "", session_id: str = "", tool_call_id: 
                 # Only when the tool says it wrote the file: after a refused or
                 # failed write, whatever is at the path came from somewhere else.
                 if status == "ok":
-                    r.track_file(platform, chat_id, path)
+                    # write_file puts exactly its content at a new path, so we
+                    # can insist the file holds that and nothing else.
+                    text = (args or {}).get("content") if tool_name == "write_file" else None
+                    expected = r.text_ident(text) if isinstance(text, str) else None
+                    r.track_file(platform, chat_id, path, expected=expected)
             elif what == TOUCH:
-                r.touch_file(path, platform, chat_id)
+                if status == "ok":
+                    r.touch_file(path, platform, chat_id)
+                else:
+                    r.tracks_file(path)  # nothing was written: ours only if unchanged
         except Exception:
             logger.warning("disappearing: could not put a written file on the timer", exc_info=True)
     return None

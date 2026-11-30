@@ -440,16 +440,29 @@ class Retention:
             return None
         return self.clock() + ttl - early_margin(ttl)
 
-    def track_file(self, platform: str, chat_id: str, path: str) -> bool:
+    @staticmethod
+    def text_ident(text: str) -> Optional[str]:
+        """The ident a file has when it holds exactly ``text``."""
+        try:
+            return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+        except (UnicodeError, AttributeError):
+            return None
+
+    def track_file(self, platform: str, chat_id: str, path: str, expected: Optional[str] = None) -> bool:
         """Put a file the agent just created for this chat on the chat's timer.
 
         The clock starts now. A path that is already tracked keeps the earlier
         of the two deadlines, so writing a file again never extends it.
+        ``expected`` is the ident of what the call wrote: if the file holds
+        something else by now, another writer got there and it is not tracked.
         """
         path = str(path)
         deadline = self._new_deadline(platform, chat_id)
         ident = self.file_ident(path)
         if deadline is None or ident is None:
+            return False
+        if expected is not None and ident != expected:
+            logger.info("disappearing: a new file no longer holds what was written; not tracking it")
             return False
 
         def work(conn: sqlite3.Connection) -> bool:

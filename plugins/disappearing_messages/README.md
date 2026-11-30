@@ -123,7 +123,7 @@ the write is refused.
 
 `scrub.py` blanks a disappearing chat's text in a *copy* of `state.db`, by the
 same rules as deletion, so tools that copy the whole database don't carry it
-past the timer. The Failure Atlas nightly export calls it on its snapshot
+past the timer. A nightly export job can call it on its snapshot
 inside the container. Roles, tool names, timings and finish reasons stay; every
 other chat keeps its text. Usage: `python3 scrub.py <copy.db> [<agent home>]`.
 
@@ -135,8 +135,8 @@ other chat keeps its text. Usage: `python3 scrub.py <copy.db> [<agent home>]`.
   `sync_turn`) still receive each turn. The built-in memory tool is blocked;
   if an agent uses an external provider, turn it off for that agent or accept
   that it keeps a copy.
-- Files a tool copies somewhere else (for example the papareo-transcribe
-  long-job folder) are that tool's job to clean up.
+- Files a tool copies somewhere else (for example a transcription plugin's
+  working folder) are that tool's job to clean up.
 - Files the bot makes with a shell command, or with any tool other than
   `write_file` and `patch`, are not tracked. Neither are files written inside
   a sandbox (Docker, Modal and the like) or over SSH, which this process
@@ -145,9 +145,15 @@ other chat keeps its text. Usage: `python3 scrub.py <copy.db> [<agent home>]`.
   text until something else removes it.
 - A file the bot moves or renames is not followed: the moved file is kept.
   A multi-file patch that moves or deletes any file is not followed at all,
-  so a file it creates is kept too. Moves carry older content to new paths
-  in ways that can't be judged before the tool runs, and guessing wrong would
-  delete a file that was there before.
+  so a file it creates is kept too, and any written file it names stops
+  being tracked. Moves carry older content to new paths in ways that can't
+  be judged before the tool runs, and guessing wrong would delete a file
+  that was there before.
+- A multi-file patch that fails part way reports an error, so files it did
+  create are not tracked.
+- A subagent the bot starts has its own session and counts as an ordinary
+  chat: files it creates are not tracked, and its write to a tracked file
+  keeps that file.
 - On a filesystem that ignores letter case, a file the bot writes again under
   a different spelling of its name is kept.
 - A tracked file whose content is changed by something other than

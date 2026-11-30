@@ -1539,3 +1539,92 @@ def test_a_write_the_tool_did_not_report_as_done_tracks_nothing(plugin, env, tmp
     plugin._on_post_tool_call(tool_name="write_file", args=args, session_id="s1", tool_call_id="c1", status=status)
     _at(env, T0 + 10 ** 6)
     assert f.exists()
+
+
+def test_a_patch_we_do_not_follow_drops_the_rows_for_files_it_names(plugin, env, tmp_path):
+    """All before-hooks of a batch run first. A later edit in the batch must not
+    find a row for a path that a move in the same batch is about to refill."""
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    mine, old = tmp_path / "mine.txt", tmp_path / "old.txt"
+    _write(plugin, mine)
+    old.write_text("here before the chat\n")
+    delete = _patch(f"*** Delete File: {mine}")
+    move = _patch(f"*** Move File: {old} -> {mine}")
+    edit = {"path": str(mine), "old_string": "before", "new_string": "BEFORE"}
+    for call, args in (("a1", delete), ("a2", move), ("b", edit)):
+        plugin._on_pre_tool_call(tool_name="patch", args=args, session_id="s1", tool_call_id=call)
+    mine.unlink()
+    old.rename(mine)
+    mine.write_text("here BEFORE the chat\n")
+    for call, args in (("a1", delete), ("a2", move), ("b", edit)):
+        plugin._on_post_tool_call(tool_name="patch", args=args, session_id="s1", tool_call_id=call, status="ok")
+    _at(env, T0 + 10 ** 6)
+    assert mine.exists()
+
+
+def test_the_edit_checked_first_still_cannot_adopt_a_moved_in_file(plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    mine, old = tmp_path / "mine.txt", tmp_path / "old.txt"
+    _write(plugin, mine)
+    old.write_text("here before the chat\n")
+    move = _patch(f"*** Delete File: {mine}", f"*** Move File: {old} -> {mine}")
+    edit = {"path": str(mine), "old_string": "before", "new_string": "BEFORE"}
+    plugin._on_pre_tool_call(tool_name="patch", args=edit, session_id="s1", tool_call_id="b")
+    plugin._on_pre_tool_call(tool_name="patch", args=move, session_id="s1", tool_call_id="a")
+    mine.unlink()
+    old.rename(mine)
+    mine.write_text("here BEFORE the chat\n")
+    plugin._on_post_tool_call(tool_name="patch", args=move, session_id="s1", tool_call_id="a", status="ok")
+    plugin._on_post_tool_call(tool_name="patch", args=edit, session_id="s1", tool_call_id="b", status="ok")
+    _at(env, T0 + 10 ** 6)
+    assert mine.exists()
+
+
+def test_a_failed_edit_does_not_refresh_what_the_row_stands_for(plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    mine = tmp_path / "mine.txt"
+    _write(plugin, mine)
+    edit = {"path": str(mine), "old_string": "nope", "new_string": "x"}
+    plugin._on_pre_tool_call(tool_name="patch", args=edit, session_id="s1", tool_call_id="b")
+    mine.write_text("an older file something else put here\n")
+    plugin._on_post_tool_call(tool_name="patch", args=edit, session_id="s1", tool_call_id="b", status="error")
+    _at(env, T0 + 10 ** 6)
+    assert mine.exists()
+
+
+def test_a_patch_we_do_not_follow_leaves_an_attachments_row(plugin, env, tmp_path):
+    _session(env, "s1")
+    f, g = tmp_path / "in.txt", tmp_path / "g.txt"
+    f.write_text("sent in by the chat")
+    env.r.observe("signal", GROUP, 120, [str(f)], sender="moana")
+    args = _patch(f"*** Move File: {g} -> {f}")
+    plugin._on_pre_tool_call(tool_name="patch", args=args, session_id="s1", tool_call_id="a")
+    plugin._on_post_tool_call(tool_name="patch", args=args, session_id="s1", tool_call_id="a", status="error")
+    assert _at(env, T0 + 120).files_deleted == 1
+
+
+def test_a_new_file_someone_else_overwrote_straight_away_is_not_tracked(plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "f.txt"
+    args = {"path": str(f), "content": "chat words\n"}
+    plugin._on_pre_tool_call(tool_name="write_file", args=args, session_id="s1", tool_call_id="c1")
+    f.write_text("an ordinary chat wrote here a moment later\n")
+    plugin._on_post_tool_call(tool_name="write_file", args=args, session_id="s1", tool_call_id="c1", status="ok")
+    _at(env, T0 + 10 ** 6)
+    assert f.exists()
+
+
+@pytest.mark.parametrize("content", ["", "x", "no newline", "crlf\r\nline\r\n", "tēnā koe — whānau\n", "x" * 200000])
+def test_real_write_file_of_any_text_is_still_tracked(real, plugin, env, tmp_path, content):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "f.txt"
+    out = real("write_file", {"path": str(f), "content": content}, "s1")
+    assert f.exists(), out
+    assert env.r.tracks_file(str(f.resolve()))
+    _at(env, T0 + 120)
+    assert not f.exists()
