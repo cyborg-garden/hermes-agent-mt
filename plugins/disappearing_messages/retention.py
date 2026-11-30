@@ -37,6 +37,7 @@ What a sweep deletes, for every chat that has had a timer on:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -114,7 +115,7 @@ CREATE TABLE IF NOT EXISTS files (
     chat_id    TEXT NOT NULL,
     path       TEXT NOT NULL,
     expires_at REAL NOT NULL,
-    ident      TEXT               -- which file this was, for files the agent wrote
+    ident      TEXT               -- hash of what the agent wrote; NULL for inbound attachments
 );
 CREATE INDEX IF NOT EXISTS files_expiry ON files (expires_at);
 CREATE TABLE IF NOT EXISTS signal_cli_files (
@@ -180,8 +181,14 @@ class Retention:
         conn = self._ledger()
         try:
             conn.executescript(_LEDGER_SCHEMA)
-            if "ident" not in {r[1] for r in conn.execute("PRAGMA table_info(files)")}:
-                conn.execute("ALTER TABLE files ADD COLUMN ident TEXT")  # ledger from before 0.2.0
+            try:
+                # A ledger from before 0.2.0 has no ident column. Adding it is
+                # always tried, never checked first: two processes can open the
+                # same old ledger at once, and a check then add would race.
+                conn.execute("ALTER TABLE files ADD COLUMN ident TEXT")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise
             if conn.execute("SELECT COUNT(*) FROM watermarks").fetchone()[0] == 0:
                 hi = self._global_max_id()
                 conn.execute(
@@ -386,16 +393,24 @@ class Retention:
 
     @staticmethod
     def file_ident(path: str) -> Optional[str]:
-        """Which file is at ``path`` right now, or None if there is none.
+        """What the file at ``path`` holds right now, or None if there is no file.
 
-        A path can be removed and made again by someone else. The sweep only
-        deletes a written file while it is still the one that was recorded.
+        A path can be removed and made again, or overwritten, by someone else.
+        A written file is only ours while it still holds what we recorded, so
+        this is a hash of the content. It does not use the inode, device or
+        times: those change when a file is touched, restored from a backup, or
+        its volume is mounted again, and none of that makes it another file.
         """
         try:
-            st = os.stat(path, follow_symlinks=False)
+            if os.path.islink(path) or not os.path.isfile(path):
+                return None
+            digest = hashlib.sha256()
+            with open(path, "rb") as fh:
+                for block in iter(lambda: fh.read(1 << 20), b""):
+                    digest.update(block)
+            return "sha256:" + digest.hexdigest()
         except OSError:
             return None
-        return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
 
     def _file_tx(self, work: Callable[[sqlite3.Connection], bool]) -> bool:
         conn = self._ledger()
@@ -437,9 +452,9 @@ class Retention:
         def work(conn: sqlite3.Connection) -> bool:
             if conn.execute("SELECT 1 FROM files WHERE path=? LIMIT 1", (path,)).fetchone():
                 conn.execute(
-                    "UPDATE files SET ident=?, expires_at=MIN(expires_at, ?) WHERE path=?",
-                    (ident, deadline, path),
+                    "UPDATE files SET expires_at=MIN(expires_at, ?) WHERE path=?", (deadline, path)
                 )
+                conn.execute("UPDATE files SET ident=? WHERE path=? AND ident IS NOT NULL", (ident, path))
             else:
                 conn.execute(
                     "INSERT INTO files (id, platform, chat_id, path, expires_at, ident) VALUES (?,?,?,?,?,?)",
@@ -464,7 +479,9 @@ class Retention:
         def work(conn: sqlite3.Connection) -> bool:
             if not conn.execute("SELECT 1 FROM files WHERE path=? LIMIT 1", (path,)).fetchone():
                 return False
-            conn.execute("UPDATE files SET ident=? WHERE path=?", (ident, path))
+            # An attachment the chat sent in has no ident and is deleted by
+            # path whatever it holds; it must stay that way.
+            conn.execute("UPDATE files SET ident=? WHERE path=? AND ident IS NOT NULL", (ident, path))
             if deadline is not None:
                 conn.execute(
                     "UPDATE files SET expires_at=MIN(expires_at, ?) WHERE path=?", (deadline, path)
@@ -499,11 +516,29 @@ class Retention:
         return self._file_tx(work)
 
     def tracks_file(self, path: str) -> bool:
-        conn = self._ledger()
-        try:
-            return conn.execute("SELECT 1 FROM files WHERE path=? LIMIT 1", (str(path),)).fetchone() is not None
-        finally:
-            conn.close()
+        """Is the file now at ``path`` one we will delete?
+
+        A row whose file has since been replaced or removed is out of date: it
+        is dropped here, so a later edit can't adopt whatever is at the path now.
+        """
+        path = str(path)
+        now_ident = self.file_ident(path)
+
+        def work(conn: sqlite3.Connection) -> bool:
+            live = False
+            for fid, ident in conn.execute("SELECT id, ident FROM files WHERE path=?", (path,)).fetchall():
+                if ident is None or ident == now_ident:
+                    live = True
+                else:
+                    conn.execute("DELETE FROM files WHERE id=?", (fid,))
+                    logger.info("disappearing: a written file was replaced by something else; no longer tracking it")
+            return live
+
+        return self._file_tx(work)
+
+    def release_file(self, path: str) -> None:
+        """Stop tracking ``path`` if the file there is no longer the one we recorded."""
+        self.tracks_file(path)
 
     # ------------------------------------------------------------------ state.db
 
@@ -761,6 +796,10 @@ class Retention:
                 # by another chat, what is there now isn't ours: forget the row.
                 if ident is not None and self.file_ident(path) != ident:
                     conn.execute("DELETE FROM files WHERE id=?", (fid,))
+                    if os.path.lexists(path):
+                        logger.info(
+                            "disappearing: a written file was changed by something else; left in place"
+                        )
                     continue
                 try:
                     Path(path).unlink(missing_ok=True)

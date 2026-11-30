@@ -201,7 +201,7 @@ _UPDATE_RE = re.compile(r"^\*\*\*\s*Update\s+File:\s*(.+)$", re.MULTILINE)
 _MOVE_RE = re.compile(r"^\*\*\*\s*Move\s+File:\s*(.+?)\s*->\s*(.+)$", re.MULTILINE)
 
 # What a file-tool call may do to one path.
-NEW, TOUCH, MOVE = "new", "touch", "move"
+NEW, TOUCH, MOVE, RELEASE = "new", "touch", "move", "release"
 # (what, path, moved_from)
 _Step = Tuple[str, str, Optional[str]]
 
@@ -260,7 +260,9 @@ def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
     * A path we already track, edited by any chat: still tracked afterwards,
       because it still holds the chat's text. The exception is an ordinary
       chat replacing the whole file with ``write_file``: that is a new file
-      of its own, and the sweep leaves it alone.
+      of its own, and it stops being tracked there and then.
+    * "Already track" means the file at the path still holds what we
+      recorded. If something else replaced it since, the old row is dropped.
     * A tracked file moved to a path that isn't there yet: tracked at the new
       path with the deadline it had.
 
@@ -280,10 +282,12 @@ def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
             if not exists and r.tracks_file(source):
                 steps.append((MOVE, path, source))
         elif not exists:
+            r.tracks_file(path)  # nothing is there: forget a row left by a file since removed
             if timed:
                 steps.append((NEW, path, None))
-        elif r.tracks_file(path) and (timed or not whole):
-            steps.append((TOUCH, path, None))
+        elif r.tracks_file(path):
+            # An ordinary chat replacing the whole file makes it that chat's own.
+            steps.append((TOUCH if (timed or not whole) else RELEASE, path, None))
     if not steps:
         return
     chat = owner if timed else None
@@ -309,9 +313,12 @@ def _on_post_tool_call(tool_name: str = "", session_id: str = "", tool_call_id: 
     platform, chat_id, steps = pending
     for what, path, source in steps:
         try:
+            r = _get()
+            if what == RELEASE:
+                r.release_file(path)
+                continue
             if not os.path.isfile(path) or os.path.islink(path):
                 continue
-            r = _get()
             if what == NEW:
                 r.track_file(platform, chat_id, path)
             elif what == TOUCH:

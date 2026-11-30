@@ -92,8 +92,10 @@ among them.
     because it still holds the chat's text.
   - If an ordinary chat replaces the whole file with `write_file`, or the path
     is removed and made again by something else, the file now at that path
-    isn't the chat's any more and is kept. The sweep checks it is still the
-    same file before deleting it.
+    isn't the chat's any more and is kept. A written file is only deleted
+    while it still holds what the bot wrote (checked by a hash of the
+    content), so touching it, copying it back from a backup or moving the
+    volume doesn't save it, and replacing it does.
 - Session snapshot files and request dumps for the chat.
 - The session title, which is written from the conversation.
 
@@ -139,9 +141,9 @@ other chat keeps its text. Usage: `python3 scrub.py <copy.db> [<agent home>]`.
   can't reach.
 - A file that existed before the chat and was edited there keeps the chat's
   text until something else removes it.
-- A tracked file changed by something other than `write_file` or `patch` (a
-  shell command, another program) no longer looks like the same file, so it is
-  kept.
+- A tracked file whose content is changed by something other than
+  `write_file` or `patch` (a shell command, another program) no longer holds
+  what the bot wrote, so it is kept. The log says so when that happens.
 - If the agent restarts between starting a write and finishing it, that one
   file is not tracked.
 - Folders the bot made to hold a file stay after the file is deleted.

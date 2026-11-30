@@ -7,6 +7,7 @@ so several tests store rows with forged timestamps on purpose.
 """
 
 import logging
+import os
 import sqlite3
 import threading
 from types import SimpleNamespace
@@ -1136,3 +1137,191 @@ def test_a_file_removed_and_written_again_takes_the_shorter_timer(plugin, env, t
     _write(plugin, f, call="c2")
     assert _at(env, T0 + 60).files_deleted == 1
     assert not f.exists()
+
+
+# ---------------------------------------------------------------- through the real file tools
+
+@pytest.fixture
+def real(plugin, env, monkeypatch):
+    import model_tools
+    from hermes_cli import plugins as plugin_host
+    hooks = {"pre_tool_call": [plugin._on_pre_tool_call], "post_tool_call": [plugin._on_post_tool_call]}
+    monkeypatch.setattr(plugin_host, "has_hook", lambda name: name in hooks)
+    monkeypatch.setattr(plugin_host, "invoke_hook",
+        lambda name, **kw: [r for r in (fn(**kw) for fn in hooks.get(name, [])) if r is not None])
+    from tools import file_tools
+    monkeypatch.setattr(file_tools, "_SENSITIVE_PATH_PREFIXES", ())
+    n = [0]
+    def call(tool, args, sid, task=None):
+        n[0] += 1
+        return model_tools.handle_function_call(tool, args, task_id=task or ("t-" + sid), session_id=sid,
+                                                tool_call_id=f"call-{n[0]}")
+    return call
+
+
+def _rows(env):
+    with sqlite3.connect(env.r.ledger_path) as c:
+        return c.execute("SELECT path, expires_at, ident, chat_id FROM files").fetchall()
+
+
+def test_real_rewrites_and_edits_stay_deletable(real, plugin, env, tmp_path):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "a.txt"
+    real("write_file", {"path": str(f), "content": "one two three\n"}, "s1")
+    i1 = os.stat(f).st_ino
+    real("write_file", {"path": str(f), "content": "one two three four\n"}, "s1")
+    i2 = os.stat(f).st_ino
+    out = real("patch", {"path": str(f), "old_string": "two", "new_string": "TWO"}, "s2")
+    i3 = os.stat(f).st_ino
+    print("INODES", i1, i2, i3, out[:200])
+    assert "TWO" in f.read_text()
+    assert _rows(env)[0][2] == Retention.file_ident(str(f.resolve()))
+    _at(env, T0 + 120)
+    assert not f.exists()
+
+
+def test_real_ordinary_rewrite_then_edit_is_kept(real, plugin, env, tmp_path):
+    """README: ordinary chat replaces whole file -> it's theirs and is kept."""
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "notes.md"
+    real("write_file", {"path": str(f), "content": "secret chat words\n"}, "s1")
+    real("write_file", {"path": str(f), "content": "ordinary chat plan alpha\n"}, "s2")
+    out = real("patch", {"path": str(f), "old_string": "alpha", "new_string": "beta"}, "s2")
+    assert "beta" in f.read_text(), out
+    _at(env, T0 + 10 ** 6)
+    assert f.exists(), "ordinary chat's own file was deleted"
+
+
+def test_real_removed_then_remade_by_an_ordinary_chat_is_kept(real, plugin, env, tmp_path):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "notes.md"
+    real("write_file", {"path": str(f), "content": "secret chat words\n"}, "s1")
+    f.unlink()
+    real("write_file", {"path": str(f), "content": "ordinary chat plan alpha\n"}, "s2")
+    real("patch", {"path": str(f), "old_string": "alpha", "new_string": "beta"}, "s2")
+    _at(env, T0 + 10 ** 6)
+    assert f.exists(), "ordinary chat's own file was deleted"
+
+
+def test_real_ordinary_rewrite_then_move_is_kept(real, plugin, env, tmp_path):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f, g = tmp_path / "notes.md", tmp_path / "kept.md"
+    real("write_file", {"path": str(f), "content": "secret chat words\n"}, "s1")
+    real("write_file", {"path": str(f), "content": "ordinary chat plan alpha\n"}, "s2")
+    out = real("patch", {"mode": "patch", "patch": f"*** Begin Patch\n*** Move File: {f} -> {g}\n*** End Patch\n"}, "s2")
+    assert g.exists(), out
+    _at(env, T0 + 10 ** 6)
+    assert g.exists(), "ordinary chat's moved file was deleted"
+
+
+def test_real_move_keeps_the_file_on_the_timer(real, plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f, g = tmp_path / "a.txt", tmp_path / "b.txt"
+    real("write_file", {"path": str(f), "content": "x\n"}, "s1")
+    out = real("patch", {"mode": "patch", "patch": f"*** Begin Patch\n*** Move File: {f} -> {g}\n*** End Patch\n"}, "s1")
+    assert g.exists() and not f.exists(), out
+    _at(env, T0 + 120)
+    assert not g.exists()
+
+
+def test_real_write_from_inside_execute_code_is_tracked(real, plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "nested.txt"
+    code = f"from hermes_tools import write_file\nprint(write_file({str(f)!r}, 'hello'))\n"
+    out = real("execute_code", {"code": code}, "s1")
+    assert f.exists(), out
+    assert env.r.tracks_file(str(f.resolve()))
+    assert plugin._task_sessions == {}
+
+
+def test_real_execute_code_in_an_ordinary_chat_tracks_nothing(real, plugin, env, tmp_path):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "nested.txt"
+    code = f"from hermes_tools import write_file\nprint(write_file({str(f)!r}, 'hello'))\n"
+    out = real("execute_code", {"code": code}, "s2")
+    assert f.exists(), out
+    assert not env.r.tracks_file(str(f.resolve()))
+
+
+def test_old_ledgers_opened_at_once_all_start(tmp_path):
+    errs = []
+    for round_ in range(30):
+        home = tmp_path / f"h{round_}"
+        (home / "disappearing").mkdir(parents=True)
+        with sqlite3.connect(home / "disappearing" / "ledger.db") as c:
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("CREATE TABLE files (id TEXT PRIMARY KEY, platform TEXT NOT NULL, chat_id TEXT NOT NULL, "
+                      "path TEXT NOT NULL, expires_at REAL NOT NULL)")
+        gate = threading.Barrier(4)
+
+        def go(home=home, gate=gate):
+            try:
+                gate.wait()
+                Retention(home=home, state_db=home / "state.db")
+            except Exception as e:
+                errs.append(repr(e))
+        ts = [threading.Thread(target=go) for _ in range(4)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+    assert not errs, errs[:3]
+
+
+def test_real_edited_attachment_is_still_deleted_whatever_it_holds(real, plugin, env, tmp_path):
+    """Before this branch an inbound attachment was unlinked by path no matter what."""
+    _session(env, "s1")
+    f = tmp_path / "inbound.txt"
+    f.write_text("inbound attachment words alpha\n")
+    env.r.observe("signal", GROUP, 120, [str(f.resolve())], sender="moana")
+    out = real("patch", {"path": str(f), "old_string": "alpha", "new_string": "beta"}, "s1")
+    assert "beta" in f.read_text(), out
+    with open(f, "a") as fh:
+        fh.write("appended by a shell command\n")
+    _at(env, T0 + 10 ** 6)
+    assert not f.exists(), "inbound attachment kept forever"
+
+
+def test_real_touching_a_written_file_does_not_save_it(real, plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "a.txt"
+    real("write_file", {"path": str(f), "content": "x\n"}, "s1")
+    os.utime(f, None)
+    _at(env, T0 + 10 ** 6)
+    assert not f.exists(), "content unchanged, mtime bumped -> kept forever"
+
+
+def test_real_relative_path_is_tracked_where_it_lands(real, plugin, env, tmp_path, monkeypatch):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    monkeypatch.chdir(tmp_path)
+    out = real("write_file", {"path": "rel/out.txt", "content": "x\n"}, "s1")
+    rows = _rows(env)
+    assert rows and os.path.exists(rows[0][0])
+    _at(env, T0 + 120)
+    assert not os.path.exists(rows[0][0])
+
+
+def test_a_removed_file_made_again_with_the_same_words_by_an_ordinary_chat_is_kept(plugin, env, tmp_path):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=3600))
+    f = tmp_path / "notes.md"
+    _write(plugin, f)
+    f.unlink()
+    _write(plugin, f, sid="s2", call="c2")
+    _at(env, T0 + 10 ** 6)
+    assert f.exists()
