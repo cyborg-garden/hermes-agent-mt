@@ -9,6 +9,7 @@
     "plugins/boot_md/",
     "plugins/disappearing_messages/",
     "plugins/intelligent_routing/",
+    "plugins/observability/home_log_router/",
     "docker/deploy/",
     "hooks/lifecycle-notify/",
     "docs/rebase-journal.md"
@@ -28,6 +29,7 @@
       "Hermes, hermes-agent, Nous Research and upstream's published contributors, docs and identifiers",
       "Swarm Map / swarm-map, the former names Hermes Swarm Map / HSM, and the fork's own architecture and design notes",
       "generic tool, API, library, model, provider and standard names, and public reference material",
+      "Papa Reo (a public speech API), the footer text it prints on every transcript, and the public papareo-transcribe plugin",
       "clearly fictional placeholders (Subject A, <case>, example.com, <host>)"
     ],
     "model": "moonshotai/kimi-k3"
