@@ -116,6 +116,47 @@ def _ext_to_mime(ext: str) -> str:
     return mime_for_ext(ext, fallback="application/octet-stream")
 
 
+# Retention plugins that must hear about attachments even when a message never becomes an agent
+# turn (an uncaptioned attachment that was not fetched). Each listener is called as
+# fn(chat_id, sender, meta) and must not raise.
+RETENTION_LISTENERS: list[Any] = []
+
+
+def _notify_retention(chat_id: str, sender: str, meta: dict[str, Any]) -> None:
+    for fn in RETENTION_LISTENERS:
+        try:
+            fn(chat_id, sender, meta)
+        except Exception:
+            logger.debug("Signal: retention listener failed", exc_info=True)
+
+
+def parse_expires_in_seconds(value: Any) -> Optional[int]:
+    """Read signal-cli's ``dataMessage.expiresInSeconds``: the disappearing-message timer in
+    seconds, ``0`` when the chat does not expire messages (signal-cli sends 0 or omits the field)
+    and ``None`` when the value is present but unusable. ``None`` means "unknown", so a retention
+    plugin can fail closed instead of treating it as "keep"."""
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _retention_meta(data_message: dict, ts_ms: Any) -> dict[str, Any]:
+    """Content-free retention facts for one dataMessage: its timer and the ids signal-cli files
+    its own copy of every received attachment under, whether or not the adapter fetched it."""
+    return {
+        "expires_in_seconds": parse_expires_in_seconds(data_message.get("expiresInSeconds")),
+        "timestamp_ms": ts_ms,
+        "attachment_ids": [str(a.get("id")) for a in (data_message.get("attachments") or [])
+                           if isinstance(a, dict) and a.get("id")],
+    }
+
+
 def _remux_aac_to_m4a(aac_data: bytes) -> Optional[tuple[bytes, str]]:
     """Losslessly remux raw ADTS AAC (Android voice notes, rejected by most STT APIs) to .m4a.
     Returns ``(m4a_bytes, ".m4a")``, or ``None`` when ffmpeg is missing/fails (caller keeps the input)."""
@@ -590,6 +631,10 @@ class SignalAdapter(BasePlatformAdapter):
         if (not text or not text.strip()) and not media_urls:
             logger.debug("Signal: skipping contentless envelope from %s (%d attachments)", redact_phone(sender),
                          len(media_urls) if media_urls else 0)
+            # signal-cli still saved any attachment the adapter did not take: let retention know.
+            meta = _retention_meta(data_message, envelope_data.get("timestamp", 0))
+            if meta["attachment_ids"]:
+                _notify_retention(chat_id, sender, meta)
             return
         source = self.build_source(
             chat_id=chat_id,
@@ -612,6 +657,7 @@ class SignalAdapter(BasePlatformAdapter):
             source=source, text=text or "", message_type=msg_type, media_urls=media_urls,
             media_types=media_types, timestamp=timestamp,
             raw_message={"sender": sender, "timestamp_ms": ts_ms, "quote": quote_data if quote_data else None},
+            metadata={"signal": _retention_meta(data_message, ts_ms)},  # for retention plugins
             reply_to_message_id=reply_to_id, reply_to_text=quote_data.get("text"),
             observe_only=observe_only,
             reply_to_author_id=reply_to_author,
