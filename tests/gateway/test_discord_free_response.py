@@ -2039,12 +2039,6 @@ def test_discord_reply_counts_as_mention_defaults_true(adapter):
     assert adapter._discord_reply_counts_as_mention() is True
 
 
-def test_discord_default_config_counts_reply_as_mention():
-    from hermes_cli.config import DEFAULT_CONFIG
-
-    assert DEFAULT_CONFIG["discord"]["reply_counts_as_mention"] is True
-
-
 @pytest.mark.asyncio
 async def test_discord_reply_to_bot_still_respects_ignored_channels(adapter, monkeypatch):
     """The reply rule only stands in for the mention; channel gates still win."""

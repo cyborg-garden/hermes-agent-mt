@@ -10,9 +10,12 @@ are not" rule.
 These tests drive the REAL ``on_message`` closure registered by ``connect()``.
 """
 
+import os
 from types import SimpleNamespace
 
 import pytest
+
+from gateway.config import load_gateway_config
 
 import plugins.platforms.discord.adapter as discord_platform  # noqa: E402
 from tests.gateway.test_discord_bot_role_gate import (  # noqa: E402
@@ -166,3 +169,33 @@ async def test_bot_reply_that_mentions_a_third_bot_is_not_for_us(monkeypatch):
         )
 
     assert await _reaches_mention_gate(monkeypatch, build) is False
+
+
+# ---------------------------------------------------------------------------
+# config.yaml bridge: discord.reply_counts_as_mention reaches the env var
+# ---------------------------------------------------------------------------
+
+
+def _write_config(tmp_path, monkeypatch, body):
+    hermes_home = tmp_path / ".hermes"
+    hermes_home.mkdir()
+    (hermes_home / "config.yaml").write_text(body, encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+
+def test_bridges_reply_counts_as_mention_from_config_yaml(tmp_path, monkeypatch):
+    _write_config(tmp_path, monkeypatch, "discord:\n  reply_counts_as_mention: false\n")
+
+    load_gateway_config()
+
+    assert os.environ.get("DISCORD_REPLY_COUNTS_AS_MENTION") == "false"
+
+
+def test_reply_counts_as_mention_yaml_does_not_overwrite_env(tmp_path, monkeypatch):
+    """An explicit env var wins over config.yaml."""
+    _write_config(tmp_path, monkeypatch, "discord:\n  reply_counts_as_mention: false\n")
+    monkeypatch.setenv("DISCORD_REPLY_COUNTS_AS_MENTION", "true")
+
+    load_gateway_config()
+
+    assert os.environ.get("DISCORD_REPLY_COUNTS_AS_MENTION") == "true"
