@@ -280,6 +280,7 @@ Discord behavior is controlled through two files: **`~/.hermes/.env`** for crede
 | `DISCORD_COMMAND_SYNC_POLICY` | No | `"safe"` | Controls native slash-command startup sync. `"safe"` diffs existing global commands and only updates what changed, recreating commands when Discord metadata changes cannot be applied via patch. `"bulk"` preserves the old `tree.sync()` behavior. `"off"` skips startup sync entirely. |
 | `DISCORD_REQUIRE_MENTION` | No | `true` | When `true`, the bot only responds in server channels when `@mentioned`. Set to `false` to respond to all messages in every channel. |
 | `DISCORD_THREAD_REQUIRE_MENTION` | No | `true` | When `true`, threads are gated the same as channels, requiring `@mention` even after the bot has already participated. Set to `false` to let the bot answer every message in threads it has joined (one-on-one threads). |
+| `DISCORD_REPLY_COUNTS_AS_MENTION` | No | `true` | When `true`, a person's reply to one of the bot's messages passes the `@mention` requirement in channels and threads, even when the reply ping is switched off. Replies written by other bots never count. Set to `false` to require an explicit `@mention` every time. |
 | `DISCORD_FREE_RESPONSE_CHANNELS` | No | — | Comma-separated channel IDs where the bot responds without requiring an `@mention`, even when `DISCORD_REQUIRE_MENTION` is `true`. |
 | `DISCORD_IGNORE_NO_MENTION` | No | `true` | When `true`, the bot stays silent if a message `@mentions` other users but does **not** mention the bot. Prevents the bot from jumping into conversations directed at other people. Only applies in server channels, not DMs. |
 | `DISCORD_AUTO_THREAD` | No | `true` | When `true`, automatically creates a new thread for every `@mention` in a text channel, so each conversation is isolated (similar to Slack behavior). Messages already inside threads or DMs are unaffected. |
@@ -318,6 +319,7 @@ The `discord` section in `~/.hermes/config.yaml` mirrors the env vars above. Con
 discord:
   require_mention: true           # Require @mention in server channels
   thread_require_mention: true    # Require @mention in threads too (false = answer everything in threads it joined)
+  reply_counts_as_mention: true   # A person's reply to the bot passes the mention gate (false = explicit @mention only)
   free_response_channels: ""      # Comma-separated channel IDs (or YAML list)
   auto_thread: true               # Auto-create threads on @mention
   reactions: true                 # Add emoji reactions during processing
@@ -359,6 +361,19 @@ discord:
 :::note
 Upstream Hermes defaults this to `false`. This fork defaults to `true`.
 :::
+
+#### `discord.reply_counts_as_mention`
+
+**Type:** boolean, **Default:** `true`
+
+A person who replies to one of the bot's messages is treated as addressing the bot, so the reply passes `require_mention` and `thread_require_mention` even when the reply's `@` ping is switched off. Every other gate still applies: allowed users and roles, allowed and ignored channels, and the rule that a message which `@mentions` someone else and not this bot is left alone.
+
+This applies to people only. A reply written by another bot never counts as a mention, so `DISCORD_ALLOW_BOTS` and `bots_require_inline_mention` behave the same with this setting on or off. A reply to a deleted message, or to one Discord did not include with the event, is treated as a plain message. Replies do not start a new thread.
+
+```yaml
+discord:
+  reply_counts_as_mention: false  # explicit @mention only
+```
 
 #### `discord.free_response_channels`
 
