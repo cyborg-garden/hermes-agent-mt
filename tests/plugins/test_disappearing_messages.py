@@ -866,3 +866,150 @@ def test_an_old_confirmation_cannot_wipe_a_readded_row(env, tmp_path):
     _at(env, T0 + 1000 + 3600)
     mod.sweep(str(data), str(env.home))
     assert not (data / "attachments" / "reusedId001.m4a").exists()
+
+
+# ---------------------------------------------------------------- files the agent writes
+
+def _write(plugin, path, sid="s1", call="c1", tool="write_file", make=True, **extra):
+    """One file-tool call as the hooks see it: before, the write itself, after."""
+    args = {"path": str(path), **extra}
+    assert plugin._on_pre_tool_call(tool_name=tool, args=args, session_id=sid, tool_call_id=call) is None
+    if make:
+        path.write_text("corrected transcript")
+    plugin._on_post_tool_call(tool_name=tool, args=args, session_id=sid, tool_call_id=call, result="{}")
+
+
+def test_a_file_the_agent_writes_goes_on_the_chats_timer(plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "edited.txt"
+    _write(plugin, f)
+    _at(env, T0 + 120 - early_margin(120) - 1)
+    assert f.exists()
+    assert _at(env, T0 + 120).files_deleted == 1
+    assert not f.exists()
+
+
+def test_the_written_files_clock_starts_at_the_write(plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    env.clock.t = T0 + 100
+    f = tmp_path / "edited.txt"
+    _write(plugin, f)
+    _at(env, T0 + 130)
+    assert f.exists()
+    _at(env, T0 + 220)
+    assert not f.exists()
+
+
+def test_a_file_that_was_already_there_is_never_deleted(plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "SOUL.md"
+    f.write_text("who I am")
+    _write(plugin, f)
+    _write(plugin, f, call="c2", tool="patch", old_string="a", new_string="b")
+    _at(env, T0 + 10 ** 6)
+    assert f.exists()
+
+
+def test_files_written_in_ordinary_chats_are_left_alone(plugin, env, tmp_path):
+    _session(env, "s2", chat_id=OTHER)
+    f = tmp_path / "notes.txt"
+    _write(plugin, f, sid="s2")
+    _at(env, T0 + 10 ** 6)
+    assert f.exists()
+
+
+def test_a_write_that_failed_tracks_nothing(plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "never.txt"
+    _write(plugin, f, make=False)
+    f.write_text("made later by someone else")
+    _at(env, T0 + 10 ** 6)
+    assert f.exists()
+
+
+def test_editing_a_written_file_again_does_not_extend_it(plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "edited.txt"
+    _write(plugin, f)
+    env.clock.t = T0 + 100
+    _write(plugin, f, call="c2")
+    _write(plugin, f, call="c3", tool="patch", old_string="a", new_string="b")
+    assert _at(env, T0 + 120).files_deleted == 1
+    assert not f.exists()
+
+
+def test_files_added_or_moved_by_a_multi_file_patch_are_tracked(plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    first = tmp_path / "first.txt"
+    _write(plugin, first)
+    added, moved, kept = tmp_path / "added.txt", tmp_path / "moved.txt", tmp_path / "kept.txt"
+    old, old_moved = tmp_path / "old.txt", tmp_path / "old-moved.txt"
+    kept.write_text("here before the chat")
+    old.write_text("here before the chat")
+    text = (
+        f"*** Begin Patch\n*** Add File: {added}\n+hi\n*** Update File: {kept}\n"
+        f"*** Move File: {first} -> {moved}\n*** Move File: {old} -> {old_moved}\n*** End Patch\n"
+    )
+    args = {"mode": "patch", "patch": text}
+    plugin._on_pre_tool_call(tool_name="patch", args=args, session_id="s1", tool_call_id="c9")
+    added.write_text("hi")
+    first.rename(moved)
+    old.rename(old_moved)
+    plugin._on_post_tool_call(tool_name="patch", args=args, session_id="s1", tool_call_id="c9", result="{}")
+    _at(env, T0 + 10 ** 6)
+    assert not added.exists() and not moved.exists()
+    assert kept.exists() and old_moved.exists()
+
+
+def test_tracking_a_written_file_never_blocks_the_tool(plugin, env, tmp_path, monkeypatch):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+
+    def broken(*a, **k):
+        raise sqlite3.OperationalError("locked")
+
+    monkeypatch.setattr(env.r, "session_chat", broken)
+    f = tmp_path / "edited.txt"
+    _write(plugin, f)
+    assert f.exists()
+
+
+def test_the_plugin_listens_for_finished_tool_calls(plugin, monkeypatch):
+    monkeypatch.setattr(threading.Thread, "start", lambda self: None)
+    seen = {}
+    plugin.register(SimpleNamespace(register_hook=lambda name, fn: seen.setdefault(name, fn)))
+    assert seen["post_tool_call"] is plugin._on_post_tool_call
+
+
+def test_a_real_write_file_call_is_tracked_end_to_end(plugin, env, tmp_path, monkeypatch):
+    """Through the real tool dispatcher, so the hook arguments are the real ones."""
+    import model_tools
+    from hermes_cli import plugins as plugin_host
+
+    hooks = {"pre_tool_call": [plugin._on_pre_tool_call], "post_tool_call": [plugin._on_post_tool_call]}
+    monkeypatch.setattr(plugin_host, "has_hook", lambda name: name in hooks)
+    monkeypatch.setattr(
+        plugin_host, "invoke_hook",
+        lambda name, **kw: [r for r in (fn(**kw) for fn in hooks.get(name, [])) if r is not None],
+    )
+    # macOS keeps pytest's tmp folder under /private/var, which the file tool guards.
+    from tools import file_tools
+    monkeypatch.setattr(file_tools, "_SENSITIVE_PATH_PREFIXES", ())
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "edits" / "edited.txt"
+    out = model_tools.handle_function_call(
+        "write_file", {"path": str(f), "content": "fixed names"},
+        task_id="t-e2e", session_id="s1", tool_call_id="call-1",
+    )
+    assert f.exists(), out
+    assert f.read_text() == "fixed names"
+    assert env.r.tracks_file(str(f.resolve()))
+    _at(env, T0 + 120)
+    assert not f.exists()

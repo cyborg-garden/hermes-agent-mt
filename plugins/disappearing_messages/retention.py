@@ -381,6 +381,51 @@ class Retention:
             conn.close()
         return ttl
 
+    def track_file(self, platform: str, chat_id: str, path: str, follows: Optional[str] = None) -> bool:
+        """Put a file the agent wrote for this chat on the chat's timer.
+
+        The clock starts now, when the file was written. A path already tracked
+        keeps its deadline, so writing it again never extends it. ``follows``
+        is the path this file was moved from: it keeps that file's deadline.
+        """
+        ttl = self.current_ttl(platform, chat_id)
+        if not ttl or ttl <= 0:
+            return False
+        deadline = self.clock() + ttl - early_margin(ttl)
+        conn = self._ledger()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM files WHERE path=? LIMIT 1", (str(path),)).fetchone():
+                conn.execute("COMMIT")
+                return True
+            if follows:
+                row = conn.execute(
+                    "SELECT MIN(expires_at) FROM files WHERE path=?", (str(follows),)
+                ).fetchone()
+                if row and row[0] is not None:
+                    deadline = min(deadline, float(row[0]))
+            conn.execute(
+                "INSERT INTO files (id, platform, chat_id, path, expires_at) VALUES (?,?,?,?,?)",
+                (uuid.uuid4().hex, platform, chat_id, str(path), deadline),
+            )
+            conn.execute("COMMIT")
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+        return True
+
+    def tracks_file(self, path: str) -> bool:
+        conn = self._ledger()
+        try:
+            return conn.execute("SELECT 1 FROM files WHERE path=? LIMIT 1", (str(path),)).fetchone() is not None
+        finally:
+            conn.close()
+
     # ------------------------------------------------------------------ state.db
 
     def _state(self) -> Optional[sqlite3.Connection]:

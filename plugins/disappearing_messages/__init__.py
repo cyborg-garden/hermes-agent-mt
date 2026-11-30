@@ -13,11 +13,14 @@ Hooks:
     Sender timestamps are never used; everything runs on this host's clock.
   * ``pre_tool_call`` — refuse long-term ``memory`` writes in a disappearing
     chat; memory is shared across chats and cannot expire with one of them.
+  * ``pre_tool_call`` + ``post_tool_call`` — when ``write_file`` or ``patch``
+    creates a file in a disappearing chat, put that file on the chat's timer.
 A background thread sweeps every ``DISAPPEARING_SWEEP_SECONDS`` (default 30).
 
 Limits, stated plainly: this deletes our copies on this host. It cannot reach
 other people's devices, Signal itself, model providers, external memory
-providers, files a tool copied elsewhere, or host backups. See README.md.
+providers, files a tool copied elsewhere, files made by a shell command, or
+host backups. See README.md.
 """
 
 from __future__ import annotations
@@ -28,7 +31,7 @@ import re
 import threading
 import weakref
 from pathlib import Path
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .retention import Retention
 
@@ -38,12 +41,19 @@ SUPPORTED_PLATFORMS = {"signal"}
 # Long-term stores that are shared across chats and can't expire with one.
 MEMORY_TOOLS = {"memory", "skill_manage", "remember_person"}
 MEMORY_READ_ACTIONS = {"read", "list", "view", "search", "get"}
+# Tools that create files. A file one of these creates in a disappearing chat
+# goes on that chat's timer.
+FILE_WRITE_TOOLS = {"write_file", "patch"}
+MAX_PENDING_WRITES = 256
 
 _retention: Optional[Retention] = None
 _init_lock = threading.Lock()
 _stop = threading.Event()
 _filter: Optional["RedactFilter"] = None
 _gateway_ref: Optional["weakref.ReferenceType"] = None
+# tool call -> (platform, chat_id, [(path, moved_from)]) between the two tool hooks
+_pending_writes: Dict[str, Tuple[str, str, List[Tuple[str, Optional[str]]]]] = {}
+_pending_lock = threading.Lock()
 SWEEPER_THREAD_NAME = "disappearing-sweeper"
 
 
@@ -179,8 +189,98 @@ def _on_pre_gateway_dispatch(event: Any = None, gateway: Any = None, session_sto
     return None
 
 
+_ADD_RE = re.compile(r"^\*\*\*\s*Add\s+File:\s*(.+)$", re.MULTILINE)
+_MOVE_RE = re.compile(r"^\*\*\*\s*Move\s+File:\s*(.+?)\s*->\s*(.+)$", re.MULTILINE)
+
+
+def _resolve_written(path: str, task_id: str) -> Optional[str]:
+    """Where a file tool will write ``path``, if that is on this filesystem."""
+    if not path:
+        return None
+    try:
+        from tools import file_tools
+        if file_tools._uses_container_paths(task_id or "default"):
+            return None  # written inside a sandbox we can't see or delete from
+        return str(file_tools._resolve_path_for_task(path, task_id or "default"))
+    except Exception:
+        p = Path(path).expanduser()
+        return str(p) if p.is_absolute() else None
+
+
+def _write_targets(args: Dict[str, Any], task_id: str) -> List[Tuple[str, Optional[str]]]:
+    """(path, moved_from) for each file this call may create."""
+    found: List[Tuple[str, Optional[str]]] = []
+    if args.get("path"):
+        found.append((str(args["path"]), None))
+    text = args.get("patch")
+    if str(args.get("mode") or "") == "patch" and isinstance(text, str):
+        found += [(m.group(1).strip(), None) for m in _ADD_RE.finditer(text)]
+        found += [(m.group(2).strip(), m.group(1).strip()) for m in _MOVE_RE.finditer(text)]
+    out: List[Tuple[str, Optional[str]]] = []
+    for path, source in found:
+        resolved = _resolve_written(path, task_id)
+        if resolved:
+            out.append((resolved, _resolve_written(source, task_id) if source else None))
+    return out
+
+
+def _write_key(session_id: str, tool_call_id: str, tool_name: str) -> str:
+    return tool_call_id or f"{session_id}:{tool_name}"
+
+
+def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
+                     task_id: str, tool_call_id: str) -> None:
+    """Before a file tool runs: remember the files it is about to create.
+
+    Only a file that isn't there yet (or was moved from one we track) is ours
+    to delete later. A file that existed before the chat touched it is never
+    tracked, so the timer can't delete an agent's own files.
+    """
+    r = _get()
+    owner = r.session_chat(session_id)
+    if not owner or owner[0] not in SUPPORTED_PLATFORMS or not r.is_disappearing(*owner):
+        return
+    fresh: List[Tuple[str, Optional[str]]] = []
+    for path, source in _write_targets(args, task_id):
+        if source is not None:
+            if r.tracks_file(source):
+                fresh.append((path, source))
+        elif not os.path.lexists(path):
+            fresh.append((path, None))
+    if not fresh:
+        return
+    with _pending_lock:
+        while len(_pending_writes) >= MAX_PENDING_WRITES:
+            _pending_writes.pop(next(iter(_pending_writes)))
+        _pending_writes[_write_key(session_id, tool_call_id, tool_name)] = (owner[0], owner[1], fresh)
+
+
+def _on_post_tool_call(tool_name: str = "", session_id: str = "", tool_call_id: str = "", **_: Any):
+    if tool_name not in FILE_WRITE_TOOLS:
+        return None
+    with _pending_lock:
+        pending = _pending_writes.pop(_write_key(session_id, tool_call_id, tool_name), None)
+    if not pending:
+        return None
+    platform, chat_id, paths = pending
+    for path, source in paths:
+        try:
+            if os.path.isfile(path):
+                _get().track_file(platform, chat_id, path, follows=source)
+        except Exception:
+            logger.warning("disappearing: could not put a written file on the timer", exc_info=True)
+    return None
+
+
 def _on_pre_tool_call(tool_name: str = "", args: Optional[Dict[str, Any]] = None,
-                      session_id: str = "", **_: Any):
+                      session_id: str = "", task_id: str = "", tool_call_id: str = "", **_: Any):
+    if tool_name in FILE_WRITE_TOOLS:
+        try:
+            _note_file_write(tool_name, args or {}, session_id, task_id, tool_call_id)
+        except Exception:
+            # Never block a write over bookkeeping.
+            logger.warning("disappearing: could not check a file write", exc_info=True)
+        return None
     if tool_name not in MEMORY_TOOLS:
         return None
     action = str((args or {}).get("action") or "").lower()
@@ -281,6 +381,7 @@ def _listen_to_signal() -> None:
 def register(ctx) -> None:
     ctx.register_hook("pre_gateway_dispatch", _on_pre_gateway_dispatch)
     ctx.register_hook("pre_tool_call", _on_pre_tool_call)
+    ctx.register_hook("post_tool_call", _on_post_tool_call)
     _listen_to_signal()
     _install_filter()
     _refresh_filter_chats()

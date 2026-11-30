@@ -76,6 +76,12 @@ among them.
   `~/Documents`, `~/Desktop` and `~/Downloads`, so the sweeper fails every
   minute ("Operation not permitted" in the log) and nothing is deleted.
   Copy the script again after you update it.
+- Files the bot writes in the chat with `write_file` or `patch`, for example a
+  corrected transcript it sends back. The file's clock starts when it is
+  written. Writing it again doesn't extend it, and a file moved by a patch
+  keeps the deadline it had. Only files the chat created are tracked: a file
+  that was there before the bot touched it is never deleted, so the timer
+  can't remove the agent's own files.
 - Session snapshot files and request dumps for the chat.
 - The session title, which is written from the conversation.
 
@@ -115,6 +121,13 @@ other chat keeps its text. Usage: `python3 scrub.py <copy.db> [<agent home>]`.
   that it keeps a copy.
 - Files a tool copies somewhere else (for example the papareo-transcribe
   long-job folder) are that tool's job to clean up.
+- Files the bot makes with a shell command, or with any tool other than
+  `write_file` and `patch`, are not tracked. Neither are files written inside
+  a sandbox (Docker, Modal and the like), which this process can't reach.
+- A file that existed before the chat and was edited there keeps the chat's
+  text until something else removes it.
+- If the agent restarts in the instant between starting a write and finishing
+  it, that one file is not tracked.
 - It does not delete anything stored before it was turned on, or log lines
   written before then. It only blanks previews on log lines that name the chat
   or one of its sessions, and a brand-new session is only known after the next
