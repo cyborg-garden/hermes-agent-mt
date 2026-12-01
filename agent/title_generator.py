@@ -817,7 +817,8 @@ def auto_title_session(
             return
         from agent.protected_session import skip_side_task
         if skip_side_task("title_generation", None, user_message, title_preview,
-                          session_db=session_db, session_id=session_id):
+                          session_db=persistence if persistence is not None else session_db,
+                          session_id=session_id):
             return
         # This thread starts AFTER the turn's ambient context was reset; republish it so the call carries
         # the same Portal ``conversation=`` tag (root-of-lineage) and bills usage to this session.
@@ -926,7 +927,8 @@ def maybe_auto_title(
         return None
     from agent.protected_session import skip_side_task
     if skip_side_task("title_generation", None, user_message, title_preview,
-                      *(conversation_history or []), session_db=session_db, session_id=session_id):
+                      *(conversation_history or []),
+                      session_db=persistence if persistence is not None else session_db, session_id=session_id):
         return None
     # History may be pre- or post-message. Past the opening turn, skip once the session holds an
     # ``llm``/``user`` name: count alone left a machinery-opened session nameless, and a ``derived``

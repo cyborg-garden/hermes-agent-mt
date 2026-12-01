@@ -34,7 +34,9 @@ async def test_webhook_log_delivery_keeps_the_body_out_of_info(caplog, deliver):
     assert result.success
     info = [r.getMessage() for r in caplog.records if r.levelno >= logging.INFO]
     assert info and not any("PIN" in m or "alice@" in m for m in info), info
-    assert any(_SECRET_TEXT in r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG)
+    # mt: the fork keeps conversation text out of the log at every level (it may be protected
+    # transcript text), where upstream still writes it at DEBUG.
+    assert not any("PIN" in r.getMessage() or "alice@" in r.getMessage() for r in caplog.records)
 
 
 def _fresh_home(tmp_path, monkeypatch, name):
