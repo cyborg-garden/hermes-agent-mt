@@ -28,7 +28,10 @@ def signal(tmp_path, monkeypatch):
     rpc_calls = []
 
     async def rpc(method, params, rpc_id=None):
-        rpc_calls.append(method)
+        # mt: a DM from a sender outside a phone allowlist triggers one rate-limited contact lookup
+        # to re-resolve the allowlist; it fetches no attachment and is not what these tests count.
+        if method not in ("listContacts", "getUserStatus"):
+            rpc_calls.append(method)
         return {"data": base64.b64encode(b"%PDF-1.4 fake").decode()}
 
     adapter._rpc = rpc

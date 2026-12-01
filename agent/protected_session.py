@@ -235,8 +235,15 @@ def store_is_protected(db: Any, session_id: str) -> Any:
     return verbs[1](session_id)
 
 
-def _persist(agent: Any, sid: Any) -> None:
+def _agent_store(agent: Any) -> Any:
+    """The agent's store: the one it was handed, else its storage interface handle (a
+    gateway-built agent carries only the latter)."""
     db = getattr(agent, "_session_db", None)
+    return db if db is not None else getattr(agent, "persistence", None)
+
+
+def _persist(agent: Any, sid: Any) -> None:
+    db = _agent_store(agent)
     try:
         if not sid or not store_keeps_flag(db):
             return
@@ -254,7 +261,7 @@ def load_persisted(agent: Any) -> bool:
     sid = getattr(agent, "session_id", None)
     if not sid or getattr(agent, "_protected_checked_sid", None) == sid:
         return False
-    db = getattr(agent, "_session_db", None)
+    db = _agent_store(agent)
     try:
         if not store_keeps_flag(db):
             return False

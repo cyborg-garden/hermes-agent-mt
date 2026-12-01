@@ -404,7 +404,9 @@ async def test_a_message_during_a_refusal_after_the_owner_finished_keeps_the_hel
     from plugins.platforms.signal.adapter import SignalAdapter
     from tests.gateway.test_busy_burst_serial_reader import _busy_owner
     monkeypatch.setenv("SIGNAL_ALLOWED_USERS", "+155****0001")
-    monkeypatch.setenv("SIGNAL_GROUP_ALLOWED_USERS", "*")
+    # mt: an approved Signal group admits its members (authz_mixin, #55), so the group is left
+    # unapproved here: the stranger is then refused at admission, as this test needs.
+    monkeypatch.setenv("SIGNAL_GROUP_ALLOWED_USERS", "")
     adapter = SignalAdapter(PlatformConfig(enabled=True, extra={"account": "+155****9999",
                                                                 "group_sessions_per_user": False}))
     monkeypatch.setattr(adapter, "serial_receive_loop", False, raising=False)

@@ -60,7 +60,12 @@ class TestSingleSegmentHomeFolding:
     def test_non_home_paths_are_not_folded(self, monkeypatch, command):
         # Only an absolute /root prefix is the home; a relative or nested `root/` is not.
         monkeypatch.setenv("HOME", "/root")
-        assert detect_dangerous_command(command) == (False, None, None)
+        verdict = detect_dangerous_command(command)
+        if "/.ssh/" in command:
+            # mt: the fork's secret-read rule flags a shell read of any .ssh path; it is not home folding.
+            assert verdict[0] is True and verdict[-1] == "read credential/secret file"
+        else:
+            assert verdict == (False, None, None)
 
     @pytest.mark.parametrize("command", ["echo x >/root/.bashrc", "cp e '/root/.bashrc'", "tee a=/root/.bashrc"])
     def test_home_at_a_path_start_still_folds(self, monkeypatch, command):

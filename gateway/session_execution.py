@@ -193,7 +193,6 @@ class GatewaySessionAgentMixin:
             gateway_session_key=ctx.session_key,
             # mt: per-channel memory scoping (same id agent_init derives; see _context_id_for_source).
             context_id=_mt_context_id_for_source(src),
-            session_db=getattr(runner._session_db, "_db", runner._session_db),
             persistence=getattr(runner, "persistence", None),
             # Reload from disk — do not reuse the startup snapshot.
             # See #60955.

@@ -149,8 +149,10 @@ def test_credential_store_reads_mask_the_stored_secret(ops, env, tmp_path, monke
     store.write_text(body.format(pw=secret), encoding="utf-8")
     monkeypatch.setattr(file_tools, "_get_file_ops", lambda task_id: ops)
     read = json.loads(file_tools.read_file_tool(str(store), task_id="cred-store"))
-    assert not read.get("error") and "1|" in read["content"]
-    assert secret not in read["content"]
+    # mt: the fork's read floor (agent/file_safety) refuses a credential store outright, which is
+    # stricter than upstream's masked read.
+    assert "Access denied" in read.get("error", "")
+    assert secret not in json.dumps(read)
 
     command = "cat " + shlex.quote(str(store))
     raw = env.execute(command)

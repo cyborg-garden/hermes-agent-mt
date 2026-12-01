@@ -163,7 +163,9 @@ async def test_held_burst_survives_a_refused_stop_in_a_shared_group(monkeypatch,
     by the runner and must not drop B (#136759); the owner's /stop still cancels it."""
     from plugins.platforms.signal.adapter import SignalAdapter
     monkeypatch.setenv('SIGNAL_ALLOWED_USERS', '+155****0001')
-    monkeypatch.setenv('SIGNAL_GROUP_ALLOWED_USERS', '*')
+    # mt: an approved Signal group admits its members (authz_mixin, #55), so the group is left
+    # unapproved here: the stranger is then refused at admission, as this test needs.
+    monkeypatch.setenv('SIGNAL_GROUP_ALLOWED_USERS', '')
     adapter = SignalAdapter(PlatformConfig(enabled=True, extra={'account': '+155****9999',
                                                                 'group_sessions_per_user': False}))
 
