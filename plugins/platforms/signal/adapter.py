@@ -625,7 +625,7 @@ class SignalAdapter(BasePlatformAdapter):
         reply_to_author = self._extract_quote_author(quote_data)
         source = self.build_source(
             chat_id=chat_id,
-            chat_name=(group_info.get("groupName") if isinstance(group_info, dict) else None) or sender_name,
+            chat_name=self._chat_name(group_info, sender_name),
             chat_type="group" if is_group else "dm", user_id=sender,
             user_name=sender_name or sender, user_id_alt=sender_uuid if sender_uuid else None,
             chat_id_alt=group_id if is_group else None)
@@ -676,6 +676,11 @@ class SignalAdapter(BasePlatformAdapter):
         if not is_group:
             await self._maybe_reresolve_allowlist(sender, sender_uuid)
         await self.handle_message(event)
+
+    @staticmethod
+    def _chat_name(group_info: Any, sender_name: Optional[str]) -> Optional[str]:
+        """The group's name, else the sender's; a malformed ``groupInfo`` (not a dict) names no group."""
+        return (group_info.get("groupName") if isinstance(group_info, dict) else None) or sender_name
 
     async def _maybe_reresolve_allowlist(self, sender: str, sender_uuid: str) -> None:
         """Sealed-sender DMs carry only the sender's ACI. Pre-first-contact, getUserStatus returns the

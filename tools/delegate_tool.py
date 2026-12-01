@@ -662,12 +662,12 @@ def _primary_creds_for_routed_parent(creds: dict, parent_agent) -> dict:
             return {**creds, **{k: target.get(k) or None for k in _ROUTE_CRED_KEYS}}
         # An empty endpoint or key would make the child inherit the parent's (cheap) one.
         if target.get("provider"):
-            return _resolve_delegation_credentials(
+            return delegate_tool_config._resolve_delegation_credentials(
                 {k: target.get(k) for k in ("model", "provider")}, parent_agent)
     chain = getattr(parent_agent, "_fallback_chain", None) or []
     first = chain[0] if chain and isinstance(chain[0], dict) else {}
     if primary and first.get("model") == primary and (first.get("provider") or first.get("base_url")):
-        return _resolve_delegation_credentials(
+        return delegate_tool_config._resolve_delegation_credentials(
             {k: first.get(k) for k in ("model", "provider", "base_url") if first.get(k)}, parent_agent)
     raise ValueError("This turn runs on a cheap model and its primary model is not available, "
                      "so subagents cannot be started. Do the work yourself in this turn.")
