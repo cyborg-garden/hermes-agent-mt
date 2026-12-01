@@ -192,7 +192,9 @@ def test_bridges_reply_counts_as_mention_from_config_yaml(tmp_path, monkeypatch)
 
 
 def test_reply_counts_as_mention_yaml_does_not_overwrite_env(tmp_path, monkeypatch):
-    """An explicit env var wins over config.yaml."""
+    """A ``.env`` value wins over config.yaml (#109032)."""
+    from hermes_cli import env_loader
+    monkeypatch.setattr(env_loader, "_LOADED_DOTENV_KEYS", {"DISCORD_REPLY_COUNTS_AS_MENTION"})
     _write_config(tmp_path, monkeypatch, "discord:\n  reply_counts_as_mention: false\n")
     monkeypatch.setenv("DISCORD_REPLY_COUNTS_AS_MENTION", "true")
 
