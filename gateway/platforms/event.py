@@ -122,6 +122,11 @@ class MessageEvent:
     # Platform update id (Telegram ``update_id``): ``/restart`` records it so the new gateway
     # advances past it even if PTB's shutdown ACK times out.
     platform_update_id: Optional[int] = None
+    # The message body exactly as its sender typed it, when the adapter can vouch for that: no
+    # quoted or forwarded message, thread or channel history, attachment contents or sender
+    # prefix, and never for a message this account sent. Left None otherwise. Read only by
+    # agent.protected_session.note_person_message.
+    person_text: Optional[str] = None
     # Media attachments: local file paths (for vision tool access)
     media_urls: list[str] = field(default_factory=list)
     media_types: list[str] = field(default_factory=list)

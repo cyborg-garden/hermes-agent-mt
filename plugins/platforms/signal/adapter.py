@@ -611,6 +611,10 @@ class SignalAdapter(BasePlatformAdapter):
                 return
         chat_id = f"group:{group_id}" if is_group else sender
         text = data_message.get("message", "")
+        # The body as the sender typed it. Signal carries a quoted message and attachments in
+        # their own fields, so nothing else is in it. A message synced from this account's own
+        # sends is left out.
+        person_text = text if isinstance(text, str) and not is_note_to_self else None
         if text and (mentions := data_message.get("mentions", [])):
             text = _render_mentions(text, mentions)
         observe_only = False
@@ -653,7 +657,8 @@ class SignalAdapter(BasePlatformAdapter):
                 timestamp = datetime.fromtimestamp(ts_ms / 1000, tz=UTC)
         # raw_message keeps sender + timestamp_ms so processing hooks can build sendReaction targets.
         event = MessageEvent(
-            source=source, text=text or "", message_type=msg_type, media_urls=media_urls,
+            source=source, text=text or "", person_text=person_text, message_type=msg_type,
+            media_urls=media_urls,
             media_types=media_types, timestamp=timestamp,
             raw_message={"sender": sender, "timestamp_ms": ts_ms, "quote": quote_data if quote_data else None},
             metadata={"signal": _retention_meta(data_message, ts_ms)},  # for retention plugins

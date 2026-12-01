@@ -44,6 +44,7 @@ import re
 import sys
 import threading
 import weakref
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any, Iterator, Optional
@@ -55,6 +56,15 @@ logger = logging.getLogger(__name__)
 PROTECTED_EGRESS_MESSAGE = (
     "Blocked: this session holds protected text, which may only be sent to this "
     "agent's configured primary model. Nothing was sent."
+)
+
+
+# Shown when the transcription tool is asked for a link the person did not send.
+PROTECTED_LINK_MESSAGE = (
+    "Blocked: this session holds protected text, so a recording link is fetched "
+    "only when a person sent that exact link in this chat. Ask them to send the "
+    "link itself or attach the recording, or to start a new session with /new. "
+    "Nothing was sent."
 )
 
 
@@ -425,11 +435,124 @@ def refuse_tool_if_protected(tool_name: str, args: Any = None) -> Optional[str]:
     return PROTECTED_EGRESS_MESSAGE
 
 
+# ── links the person sent ────────────────────────────────────────────────────
+#
+# An adapter that can tell a sender's own words from everything else sets
+# ``MessageEvent.person_text``: the message body as the platform delivered it,
+# with no quoted or forwarded message, thread or channel history, attachment
+# contents or sender prefix, and never for a message this account sent. The
+# gateway records the links in that field, per chat, as the event enters
+# ``BasePlatformAdapter.handle_message``, before the runner authorises the
+# sender: any member of the chat counts, and so does another account's bot on a
+# platform that does not mark bots. ``event.text`` is not read: adapters fold
+# other content into it. An adapter that does not set the field contributes no
+# links. Session history is never consulted.
+
+PERSON_LINKS_PER_CHAT = 64
+PERSON_LINK_CHATS = 2048
+PERSON_LINK_MAX_LENGTH = 2048
+_LINK_RE = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
+_LINK_TRAILING = ".,;:!?)]}"
+_PERSON_LINKS: "OrderedDict[tuple, PersonLinks]" = OrderedDict()
+_PERSON_LINKS_LOCK = threading.Lock()
+
+
+class PersonLinks:
+    """The links sent in one chat, most recent last. Membership is exact."""
+
+    __slots__ = ("_links", "_lock")
+
+    def __init__(self) -> None:
+        self._links: "OrderedDict[str, None]" = OrderedDict()
+        self._lock = threading.Lock()
+
+    def add(self, link: str) -> None:
+        with self._lock:
+            self._links.pop(link, None)
+            self._links[link] = None
+            while len(self._links) > PERSON_LINKS_PER_CHAT:
+                self._links.popitem(last=False)
+
+    def __contains__(self, link: object) -> bool:
+        with self._lock:
+            return isinstance(link, str) and link in self._links
+
+
+def _chat_key(source: Any) -> Optional[tuple]:
+    chat = getattr(source, "chat_id", None)
+    if source is None or chat is None or str(chat) == "":
+        return None
+    platform = getattr(source, "platform", None)
+    platform = getattr(platform, "value", platform)
+    return (str(platform or ""), str(chat), str(getattr(source, "thread_id", None) or ""))
+
+
+def person_links(source: Any) -> Optional[PersonLinks]:
+    """The live record for ``source``'s chat (created on first use), else None."""
+    key = _chat_key(source)
+    if key is None:
+        return None
+    with _PERSON_LINKS_LOCK:
+        links = _PERSON_LINKS.get(key)
+        if links is None:
+            links = _PERSON_LINKS[key] = PersonLinks()
+        _PERSON_LINKS.move_to_end(key)
+        while len(_PERSON_LINKS) > PERSON_LINK_CHATS:
+            _PERSON_LINKS.popitem(last=False)
+        return links
+
+
+def note_person_message(event: Any) -> None:
+    """Record the links in an inbound event's ``person_text``. Never raises.
+
+    Synthetic events (``internal``) are skipped, and so is a sender the platform
+    marks as a bot (``source.is_bot``)."""
+    try:
+        source = getattr(event, "source", None)
+        text = getattr(event, "person_text", None)
+        if not isinstance(text, str) or "://" not in text:
+            return
+        if getattr(event, "internal", False) or getattr(source, "is_bot", False) is True:
+            return
+        # Each link as typed, and without sentence punctuation after it: both
+        # are the sender's own characters.
+        found = []
+        for m in _LINK_RE.finditer(text):
+            for link in (m.group(0), m.group(0).rstrip(_LINK_TRAILING)):
+                if len(link) <= PERSON_LINK_MAX_LENGTH and link not in found:
+                    found.append(link)
+        if not found:
+            return
+        links = person_links(source)
+        if links is None:
+            return
+        for link in found:
+            links.add(link)
+    except Exception:
+        logger.debug("protected session: could not record a message's links", exc_info=True)
+
+
+def attach_person_links(agent: Any, source: Any) -> None:
+    """Give ``agent`` its chat's record for the turn about to run. Never raises.
+
+    Always assigns, so a cached agent never keeps another chat's record."""
+    try:
+        agent._person_sent_links = person_links(source)
+    except Exception:
+        logger.debug("protected session: could not attach a chat's links", exc_info=True)
+
+
+def _person_sent(agent: Any, url: str) -> bool:
+    links = getattr(agent, "_person_sent_links", None) if agent is not None else None
+    return isinstance(links, PersonLinks) and url in links
+
+
 def _refuse_transcriber_input(name: str, args: dict) -> Optional[str]:
-    """In a protected session the transcription tool takes only a recording the
-    gateway itself downloaded: no URL (any text in history can be model-written:
-    a child's goal, a compression summary, a quoted bot reply), no other local
-    path, and no use from a delegated child."""
+    """In a protected session the transcription tool takes a recording the
+    gateway itself downloaded, or a link sent in this chat, exactly as sent
+    (the gateway's record of ``person_text``, never history: any text there can be
+    model-written: a child's goal, a compression summary, a quoted bot reply).
+    No other link, no other local path, and no use from a delegated child."""
     from agent.protected_egress_allowlist import URL_ARGUMENT_TOOLS
 
     sess = _SESSION.get()
@@ -437,9 +560,10 @@ def _refuse_transcriber_input(name: str, args: dict) -> Optional[str]:
     if agent is not None and (getattr(agent, "_delegate_depth", 0) or 0) > 0:
         logger.info("protected session: refused %s in a delegated child", name)
         return PROTECTED_EGRESS_MESSAGE
-    if str(args.get(URL_ARGUMENT_TOOLS[name]) or "").strip():
-        logger.info("protected session: refused %s fetching a URL", name)
-        return PROTECTED_EGRESS_MESSAGE
+    url = str(args.get(URL_ARGUMENT_TOOLS[name]) or "").strip()
+    if url and not _person_sent(agent, url):
+        logger.info("protected session: refused %s fetching a link no person sent", name)
+        return PROTECTED_LINK_MESSAGE
     path = str(args.get("path") or "").strip()
     if path and not _gateway_downloaded(path):
         logger.info("protected session: refused %s on a path the gateway did not download", name)
