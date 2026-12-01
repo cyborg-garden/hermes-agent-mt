@@ -10,7 +10,7 @@ import pytest
 from agent import protected_session as ps
 from gateway.config import PlatformConfig
 
-BOT_PHONE = "+15551234567"
+BOT_PHONE = "+10000000000"
 GROUP_ID = "dGVzdC1ncm91cC1pZA=="
 SENDER = "9f0d3e42-dddd-eeee-ffff-000000000002"
 TS = 1750000000000

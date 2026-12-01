@@ -97,7 +97,7 @@ def test_file_tools_allowed_on_this_machine(protected, backend, env_type, tool):
     assert ps.refuse_tool_if_protected(tool, {"path": "notes.txt"}, task_id="t") is None
 
 
-@pytest.mark.parametrize("docker_host", ["tcp://10.0.0.5:2376", "ssh://builder@remote"])
+@pytest.mark.parametrize("docker_host", ["tcp://builder.example:2376", "ssh://builder@remote"])
 def test_file_tools_refused_on_a_remote_docker_daemon(protected, backend, monkeypatch, docker_host):
     backend("docker")
     monkeypatch.setenv("DOCKER_HOST", docker_host)
