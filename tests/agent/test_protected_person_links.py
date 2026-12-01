@@ -265,23 +265,3 @@ def test_unprotected_sessions_fetch_any_link():
         assert ask("https://share.example/v.m4a") is None
     finally:
         ps.reset(tok)
-
-
-def test_the_adapter_records_links_before_handling(monkeypatch):
-    """Every inbound event passes BasePlatformAdapter.handle_message."""
-    import asyncio
-    import inspect
-
-    from gateway.platforms import base
-
-    src = inspect.getsource(base.BasePlatformAdapter.handle_message)
-    body = src.split('"""', 2)[2]
-    first = next(l.strip() for l in body.splitlines() if l.strip() and not l.strip().startswith("#"))
-    assert first == "note_person_message(event)"
-
-    seen = []
-    monkeypatch.setattr(base, "note_person_message", seen.append)
-    adapter = SimpleNamespace(_message_handler=None, name="test")
-    ev = event(LINK)
-    asyncio.run(base.BasePlatformAdapter.handle_message(adapter, ev))
-    assert seen == [ev]

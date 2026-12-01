@@ -71,7 +71,7 @@ async def _dispatch(adapter, envelope):
 
 
 def _recorded(ev, link):
-    ps.note_person_message(ev)
+    """The adapter itself records before it hands the event on."""
     return link in ps.person_links(ev.source)
 
 

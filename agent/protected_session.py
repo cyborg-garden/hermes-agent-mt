@@ -440,20 +440,21 @@ def refuse_tool_if_protected(tool_name: str, args: Any = None) -> Optional[str]:
 # An adapter that can tell a sender's own words from everything else sets
 # ``MessageEvent.person_text``: the message body as the platform delivered it,
 # with no quoted or forwarded message, thread or channel history, attachment
-# contents or sender prefix, and never for a message this account sent. The
-# gateway records the links in that field, per chat, as the event enters
-# ``BasePlatformAdapter.handle_message``, before the runner authorises the
-# sender: any member of the chat counts, and so does another account's bot on a
-# platform that does not mark bots. ``event.text`` is not read: adapters fold
-# other content into it. An adapter that does not set the field contributes no
-# links. Session history is never consulted.
+# contents or sender prefix, and never for a message this account sent. That
+# adapter then calls ``note_person_message(event)`` before it hands the event to
+# ``handle_message``, which records the links in the field per chat. This is
+# before the runner authorises the sender: any member of the chat counts, and so
+# does another account's bot on a platform that does not mark bots.
+# ``event.text`` is not read: adapters fold other content into it. An adapter
+# that does not make the call contributes no links. Session history is never
+# consulted.
 
 PERSON_LINKS_PER_CHAT = 64
 PERSON_LINK_CHATS = 2048
 PERSON_LINK_MAX_LENGTH = 2048
 _LINK_RE = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
 _LINK_TRAILING = ".,;:!?)]}"
-_PERSON_LINKS: "OrderedDict[tuple, PersonLinks]" = OrderedDict()
+_PERSON_LINKS: OrderedDict[tuple, PersonLinks] = OrderedDict()
 _PERSON_LINKS_LOCK = threading.Lock()
 
 
@@ -463,7 +464,7 @@ class PersonLinks:
     __slots__ = ("_links", "_lock")
 
     def __init__(self) -> None:
-        self._links: "OrderedDict[str, None]" = OrderedDict()
+        self._links: OrderedDict[str, None] = OrderedDict()
         self._lock = threading.Lock()
 
     def add(self, link: str) -> None:

@@ -32,6 +32,7 @@ except Exception:
 
 from gateway.config import Platform, PlatformConfig
 from agent.i18n import t
+from agent.protected_session import note_person_message
 from gateway.platforms.base import (
     BasePlatformAdapter, SendResult, cache_image_from_bytes_async,
     cache_audio_from_bytes_async, cache_document_from_bytes_async, cache_image_from_url, utf16_len,
@@ -672,6 +673,7 @@ class SignalAdapter(BasePlatformAdapter):
         logger.debug("Signal: message from %s in %s (%d chars)", redact_phone(sender), chat_id[:20], len(text or ""))
         if not is_group:
             await self._maybe_reresolve_allowlist(sender, sender_uuid)
+        note_person_message(event)
         await self.handle_message(event)
 
     async def _maybe_reresolve_allowlist(self, sender: str, sender_uuid: str) -> None:
