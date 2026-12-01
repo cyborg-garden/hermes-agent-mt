@@ -108,11 +108,14 @@ async def test_silence_token_suppresses_delivery_but_preserves_transcript(monkey
         "failed": False,
     })
 
+    event = _event()
     response = await runner._handle_message_with_agent(
-        _event(), _source(), "agent:main:telegram:group:-1001:12345", 1
+        event, _source(), "agent:main:telegram:group:-1001:12345", 1
     )
 
     assert response == ""
+    # The adapter's completion hook reads this: 👀 cleared without ✅ on Discord (#245).
+    assert event._intentional_silence is True
     appended = [call.args[1] for call in runner.session_store.append_to_transcript.call_args_list]
     assert {"role": "assistant", "content": "[SILENT]"}.items() <= appended[-1].items()
     assert [msg["role"] for msg in appended if msg.get("role") in {"user", "assistant"}] == ["user", "assistant"]
@@ -158,8 +161,10 @@ async def test_prose_mentioning_silence_token_is_delivered(monkeypatch, tmp_path
         "failed": False,
     })
 
+    event = _event()
     response = await runner._handle_message_with_agent(
-        _event(), _source(), "agent:main:telegram:group:-1001:12345", 1
+        event, _source(), "agent:main:telegram:group:-1001:12345", 1
     )
 
     assert response == text
+    assert getattr(event, "_intentional_silence", False) is False

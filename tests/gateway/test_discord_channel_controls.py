@@ -248,7 +248,7 @@ async def test_normal_channel_still_auto_threads(adapter, monkeypatch):
     message = make_message(channel=FakeTextChannel(channel_id=900), content="hello")
     await adapter._handle_message(message)
 
-    adapter._auto_create_thread.assert_awaited_once()
+    assert adapter._unopened_auto_thread(str(message.id)) is not None  # opens on first send (#245)
     adapter.handle_message.assert_awaited_once()
     event = adapter.handle_message.await_args.args[0]
     assert event.source.chat_type == "thread"
@@ -295,14 +295,14 @@ async def test_no_thread_with_auto_thread_disabled_is_noop(adapter, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_auto_thread_failure_skips_agent_and_notifies_user(adapter, monkeypatch):
+async def test_auto_thread_failure_never_replies_inline_and_notifies_user(adapter, monkeypatch):
     """Auto-thread creation failure must not trigger an inline parent-channel reply.
 
     Before #20243, ``effective_channel = auto_threaded_channel or message.channel``
     silently routed the response back to the parent channel when thread creation
-    failed, breaking thread-first Discord workflows. The fix surfaces a short
-    visible error to the parent channel and skips agent invocation entirely so
-    the user can retry.
+    failed, breaking thread-first Discord workflows. The thread now opens on the
+    turn's first send (#245), so the failure surfaces there: one short visible
+    error in the parent channel, and the reply itself is never posted inline.
     """
     monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "false")
     monkeypatch.setenv("DISCORD_AUTO_THREAD", "true")
@@ -317,24 +317,30 @@ async def test_auto_thread_failure_skips_agent_and_notifies_user(adapter, monkey
     message = make_message(channel=channel, content="hello")
     await adapter._handle_message(message)
 
+    # Nothing visible happens until the agent speaks.
+    adapter._auto_create_thread.assert_not_awaited()
+    channel.send.assert_not_awaited()
+    source = adapter.handle_message.await_args.args[0].source
+
+    result = await adapter.send(source.chat_id, "the agent's reply")
+
     adapter._auto_create_thread.assert_awaited_once()
-    # Agent must NOT be invoked when the routing target failed.
-    adapter.handle_message.assert_not_awaited()
-    # User gets a visible explanation in the parent channel instead of a silent
-    # inline reply.
+    assert not result.success
+    # User gets a visible explanation in the parent channel instead of an inline reply.
     channel.send.assert_awaited_once()
     sent_text = channel.send.await_args.args[0]
     assert "could not create" in sent_text.lower()
     assert "thread" in sent_text.lower()
+    assert "the agent's reply" not in str(channel.send.await_args)
 
 
 @pytest.mark.asyncio
 async def test_auto_thread_failure_notify_error_does_not_crash(adapter, monkeypatch):
-    """If even the failure-notification send raises, we still skip the agent.
+    """If even the failure-notification send raises, the send still fails cleanly.
 
     ``message.channel.send`` itself can fail (the same connect issue that
     killed thread creation often kills plain sends too). The handler should
-    swallow the secondary error and still avoid invoking the agent.
+    swallow the secondary error and still never post the reply inline.
     """
     monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "false")
     monkeypatch.setenv("DISCORD_AUTO_THREAD", "true")
@@ -348,11 +354,14 @@ async def test_auto_thread_failure_notify_error_does_not_crash(adapter, monkeypa
     channel.send = AsyncMock(side_effect=RuntimeError("Cannot connect to host discord.com:443"))
     message = make_message(channel=channel, content="hello")
 
-    # No exception must propagate.
     await adapter._handle_message(message)
+    source = adapter.handle_message.await_args.args[0].source
 
+    # No exception must propagate.
+    result = await adapter.send(source.chat_id, "the agent's reply")
+
+    assert not result.success
     adapter._auto_create_thread.assert_awaited_once()
-    adapter.handle_message.assert_not_awaited()
     channel.send.assert_awaited_once()
 
 

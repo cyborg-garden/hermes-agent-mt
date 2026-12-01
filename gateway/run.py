@@ -13296,6 +13296,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     session_entry.session_id,
                 )
                 response = ""
+                # The adapter's completion hook reads it: a silent turn clears its in-progress
+                # reaction without the "replied" one (Discord 👀 without ✅, #245).
+                try:
+                    event._intentional_silence = True
+                except Exception:
+                    pass
 
             # Auto voice reply: send TTS audio before the text response
             _already_sent = bool(agent_result.get("already_sent"))
