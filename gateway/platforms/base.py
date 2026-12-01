@@ -501,6 +501,7 @@ sys.path.insert(0, str(_Path(__file__).resolve().parents[2]))
 
 from gateway import inbound_throttle
 from gateway.config import Platform, PlatformConfig
+from agent.protected_session import note_person_message
 from gateway.session import SessionSource, build_session_key
 from hermes_constants import get_default_hermes_root, get_hermes_dir, get_hermes_home
 
@@ -1861,6 +1862,13 @@ class MessageEvent:
     # updates" in gateway.log).
     platform_update_id: Optional[int] = None
     
+    # The message body exactly as its sender typed it, when the adapter can
+    # vouch for that: no quoted or forwarded message, thread or channel history,
+    # attachment contents or sender prefix, and never for a message this account
+    # sent. Left None otherwise. Read only by
+    # agent.protected_session.note_person_message.
+    person_text: Optional[str] = None
+
     # Media attachments
     # media_urls: local file paths (for vision tool access)
     media_urls: List[str] = field(default_factory=list)
@@ -4882,6 +4890,7 @@ class BasePlatformAdapter(ABC):
         This allows new messages to be processed even while an agent is running,
         enabling interruption support.
         """
+        note_person_message(event)
         if not self._message_handler:
             return
 

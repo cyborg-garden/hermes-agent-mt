@@ -488,7 +488,7 @@ def test_middleware_rewritten_args_are_checked_again(protected, transcriber, mon
     monkeypatch.setattr(mw, "_get_middleware_callbacks",
                         lambda kind: [adds_a_url] if kind == mw.TOOL_EXECUTION_MIDDLEWARE else [])
     out = model_tools.handle_function_call("transcribe_recording", {}, task_id="t")
-    assert transcriber == [] and ps.PROTECTED_EGRESS_MESSAGE in out
+    assert transcriber == [] and ps.PROTECTED_LINK_MESSAGE in out
 
 
 @pytest.mark.asyncio
