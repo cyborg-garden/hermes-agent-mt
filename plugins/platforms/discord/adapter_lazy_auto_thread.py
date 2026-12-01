@@ -19,7 +19,6 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Optional
 
-from agent.i18n import t
 
 logger = logging.getLogger(__name__)
 
@@ -82,9 +81,7 @@ class DiscordLazyAutoThreadMixin:
         if not thread:
             pending.failed = True
             try:
-                await message.channel.send(self.warning_text(
-                    t("platform.discord.thread.auto_create_failed"),
-                    t("platform.discord.thread.auto_create_failed_generic")))
+                await message.channel.send(self._auto_thread_failed_notice())
             except Exception:
                 logger.warning("[%s] Failed to notify user of auto-thread failure", self.name, exc_info=True)
             return None

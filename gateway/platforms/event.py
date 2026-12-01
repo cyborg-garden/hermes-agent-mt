@@ -63,6 +63,37 @@ class ProcessingOutcome(Enum):
     CANCELLED = "cancelled"
 
 
+def _shortest_timer(cur: dict, new: Any) -> Optional[int]:
+    """The shortest positive disappearing-message timer of a merged pair; ``None`` (unknown) when
+    either side is unknown, so a plugin keeps the chat's timer instead of treating it as off."""
+    if "expires_in_seconds" not in cur:
+        return new
+    old = cur["expires_in_seconds"]
+    positives = [v for v in (old, new) if isinstance(v, int) and v > 0]
+    if positives:
+        return min(positives)
+    return None if old is None or new is None else 0
+
+
+def _merge_retention_metadata(existing: Any, incoming: Any) -> None:
+    """Keep the shortest disappearing-message timer (and every attachment id) when two events
+    merge, so whatever is merged lasts no longer than its shortest timer."""
+    if existing.metadata is None:
+        existing.metadata = {}
+    for platform, meta in (incoming.metadata or {}).items():
+        if not isinstance(meta, dict) or "expires_in_seconds" not in meta:
+            continue
+        cur = existing.metadata.setdefault(platform, {})
+        if not isinstance(cur, dict):
+            continue
+        cur["expires_in_seconds"] = _shortest_timer(cur, meta["expires_in_seconds"])
+        cur.setdefault("timestamp_ms", meta.get("timestamp_ms"))
+        ids = list(cur.get("attachment_ids") or [])
+        ids += [i for i in (meta.get("attachment_ids") or []) if i not in ids]
+        if ids:
+            cur["attachment_ids"] = ids
+
+
 @dataclass
 class MessageEvent:
     """Incoming message from a platform — the normalized shape all adapters produce."""
@@ -152,7 +183,9 @@ class MessageEvent:
     _notification_reply_muted: Optional[bool] = field(default=None, init=False, repr=False, compare=False)
 
     def absorb_reply_expected(self, other: "MessageEvent") -> None:
-        """One turn now answers *other* too: an addressed message wins, then an unknown one."""
+        """One turn now answers *other* too: an addressed message wins, then an unknown one. Every
+        merge path runs through here, so the merged turn also keeps *other*'s retention facts."""
+        _merge_retention_metadata(self, other)
         if self.reply_expected is not True and other.reply_expected is not False:
             self.reply_expected = other.reply_expected
 

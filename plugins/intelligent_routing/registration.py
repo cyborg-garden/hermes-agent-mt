@@ -101,8 +101,8 @@ def _parse_model_directive(message: str) -> object:
 
 # Shared multi-user (group) sessions prepend a sender attribution to the message
 # before it reaches pre_llm_call — gateway/run.py emits ``f"[{user_name}] {text}"``.
-# Left in place, that "[mare] " prefix makes the classifier's leading-imperative
-# check read "[mare]" instead of the real first word ("list"), so EVERY group
+# Left in place, that "[alice] " prefix makes the classifier's leading-imperative
+# check read "[alice]" instead of the real first word ("list"), so EVERY group
 # turn fails the mechanical test and routes premium — the router goes inert in
 # exactly the place agents live. Peel a SINGLE leading "[token] " attribution
 # (one line, bounded length, no nested "]") so the classifier sees the real ask.
