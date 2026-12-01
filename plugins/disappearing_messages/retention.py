@@ -37,6 +37,7 @@ What a sweep deletes, for every chat that has had a timer on:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -113,7 +114,8 @@ CREATE TABLE IF NOT EXISTS files (
     platform   TEXT NOT NULL,
     chat_id    TEXT NOT NULL,
     path       TEXT NOT NULL,
-    expires_at REAL NOT NULL
+    expires_at REAL NOT NULL,
+    ident      TEXT               -- hash of what the agent wrote; NULL for inbound attachments
 );
 CREATE INDEX IF NOT EXISTS files_expiry ON files (expires_at);
 CREATE TABLE IF NOT EXISTS signal_cli_files (
@@ -179,6 +181,14 @@ class Retention:
         conn = self._ledger()
         try:
             conn.executescript(_LEDGER_SCHEMA)
+            try:
+                # A ledger from before 0.2.0 has no ident column. Adding it is
+                # always tried, never checked first: two processes can open the
+                # same old ledger at once, and a check then add would race.
+                conn.execute("ALTER TABLE files ADD COLUMN ident TEXT")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise
             if conn.execute("SELECT COUNT(*) FROM watermarks").fetchone()[0] == 0:
                 hi = self._global_max_id()
                 conn.execute(
@@ -380,6 +390,206 @@ class Retention:
         finally:
             conn.close()
         return ttl
+
+    @staticmethod
+    def file_ident(path: str) -> Optional[str]:
+        """What the file at ``path`` holds right now, or None if there is no file.
+
+        A path can be removed and made again, or overwritten, by someone else.
+        A written file is only ours while it still holds what we recorded, so
+        this is a hash of the content. It does not use the inode, device or
+        times: those change when a file is touched, restored from a backup, or
+        its volume is mounted again, and none of that makes it another file.
+
+        Raises OSError when a file is there but can't be read. That is not the
+        same as "replaced": the caller must keep its row and try again later.
+        """
+        if os.path.islink(path) or not os.path.isfile(path):
+            return None
+        digest = hashlib.sha256()
+        try:
+            with open(path, "rb") as fh:
+                for block in iter(lambda: fh.read(1 << 20), b""):
+                    digest.update(block)
+        except FileNotFoundError:
+            return None  # removed while we looked
+        return "sha256:" + digest.hexdigest()
+
+    def _file_tx(self, work: Callable[[sqlite3.Connection], bool]) -> bool:
+        conn = self._ledger()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            done = work(conn)
+            conn.execute("COMMIT")
+            return done
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def _new_deadline(self, platform: Optional[str], chat_id: Optional[str]) -> Optional[float]:
+        """Deadline for something written now in this chat; None if it has no timer."""
+        if not platform or not chat_id:
+            return None
+        ttl = self.current_ttl(platform, chat_id)
+        if not ttl or ttl <= 0:
+            return None
+        return self.clock() + ttl - early_margin(ttl)
+
+    @staticmethod
+    def text_ident(text: str) -> Optional[str]:
+        """The ident a file has when it holds exactly ``text``."""
+        try:
+            return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+        except (UnicodeError, AttributeError):
+            return None
+
+    def track_file(self, platform: str, chat_id: str, path: str, expected: Optional[str] = None) -> bool:
+        """Put a file the agent just created for this chat on the chat's timer.
+
+        The clock starts now. A path that is already tracked keeps the earlier
+        of the two deadlines, so writing a file again never extends it.
+        ``expected`` is the ident of what the call wrote: if the file holds
+        something else by now, another writer got there and it is not tracked.
+        """
+        path = str(path)
+        deadline = self._new_deadline(platform, chat_id)
+        ident = self.file_ident(path)
+        if deadline is None or ident is None:
+            return False
+        if expected is not None and ident != expected:
+            logger.info("disappearing: a new file no longer holds what was written; not tracking it")
+            return False
+
+        def work(conn: sqlite3.Connection) -> bool:
+            if conn.execute("SELECT 1 FROM files WHERE path=? LIMIT 1", (path,)).fetchone():
+                conn.execute(
+                    "UPDATE files SET expires_at=MIN(expires_at, ?) WHERE path=?", (deadline, path)
+                )
+                conn.execute("UPDATE files SET ident=? WHERE path=? AND ident IS NOT NULL", (ident, path))
+            else:
+                conn.execute(
+                    "INSERT INTO files (id, platform, chat_id, path, expires_at, ident) VALUES (?,?,?,?,?,?)",
+                    (uuid.uuid4().hex, platform, chat_id, path, deadline, ident),
+                )
+            return True
+
+        return self._file_tx(work)
+
+    def touch_file(self, path: str, platform: Optional[str] = None, chat_id: Optional[str] = None,
+                   expected: Optional[str] = None) -> bool:
+        """A tracked file was changed in place: keep tracking the file now at ``path``.
+
+        Its deadline stays, or moves earlier when the change came from a chat
+        with a shorter timer. Never later. ``expected`` is the ident of what
+        the call wrote, when that is known: if the file holds something else,
+        another writer got there, and the row stands only if nothing changed.
+        """
+        path = str(path)
+        ident = self.file_ident(path)
+        if ident is None:
+            return False
+        if expected is not None and ident != expected:
+            return self.tracks_file(path)
+        deadline = self._new_deadline(platform, chat_id)
+
+        def work(conn: sqlite3.Connection) -> bool:
+            if not conn.execute("SELECT 1 FROM files WHERE path=? LIMIT 1", (path,)).fetchone():
+                return False
+            # An attachment the chat sent in has no ident and is deleted by
+            # path whatever it holds; it must stay that way.
+            conn.execute("UPDATE files SET ident=? WHERE path=? AND ident IS NOT NULL", (ident, path))
+            if deadline is not None:
+                conn.execute(
+                    "UPDATE files SET expires_at=MIN(expires_at, ?) WHERE path=?", (deadline, path)
+                )
+            return True
+
+        return self._file_tx(work)
+
+    def tracks_file(self, path: str) -> bool:
+        """Is the file now at ``path`` one we will delete?
+
+        A row whose file has since been replaced or removed is out of date: it
+        is dropped here, so a later edit can't adopt whatever is at the path now.
+        A file that can't be read right now still counts as tracked.
+        """
+        path = str(path)
+        conn = self._ledger()
+        try:
+            rows = conn.execute("SELECT id, ident FROM files WHERE path=?", (path,)).fetchall()
+        finally:
+            conn.close()
+        if not rows:
+            return False  # the usual case: nothing to hash, nothing to lock
+        if all(ident is None for _, ident in rows):
+            return True
+        try:
+            now_ident = self.file_ident(path)
+        except OSError:
+            return True
+        stale = [fid for fid, ident in rows if ident is not None and ident != now_ident]
+        if stale:
+            def work(conn: sqlite3.Connection) -> bool:
+                conn.executemany("DELETE FROM files WHERE id=?", [(fid,) for fid in stale])
+                return True
+
+            self._file_tx(work)
+            logger.info("disappearing: a written file was replaced by something else; no longer tracking it")
+        return len(stale) < len(rows)
+
+    def forget_under(self, paths: Iterable[str]) -> int:
+        """Stop tracking every written file at or under any of these paths.
+
+        For a call we can't follow. It may name a folder (a move into a folder
+        lands at folder/name) or spell a name in another letter case, so the
+        match is by folder and ignores case. Only ever drops rows: it errs
+        toward keeping files. Inbound attachments keep their rows.
+        """
+        named = [os.path.normpath(str(p)).casefold() for p in paths if p]
+        if not named:
+            return 0
+        conn = self._ledger()
+        try:
+            rows = conn.execute("SELECT id, path FROM files WHERE ident IS NOT NULL").fetchall()
+        finally:
+            conn.close()
+        gone = []
+        for fid, path in rows:
+            mine = os.path.normpath(path).casefold()
+            if any(mine == n or mine.startswith(n.rstrip(os.sep) + os.sep) for n in named):
+                gone.append((fid,))
+        if gone:
+            def work(conn: sqlite3.Connection) -> bool:
+                conn.executemany("DELETE FROM files WHERE id=?", gone)
+                return True
+
+            self._file_tx(work)
+        return len(gone)
+
+    def forget_file(self, path: str, written_only: bool = False) -> None:
+        """Stop tracking ``path``, whatever is there.
+
+        ``written_only`` keeps an inbound attachment's row: that file is the
+        chat's whoever edits it.
+        """
+        sql = "DELETE FROM files WHERE path=?" + (" AND ident IS NOT NULL" if written_only else "")
+        conn = self._ledger()
+        try:
+            if conn.execute("SELECT 1 FROM files WHERE path=? LIMIT 1", (str(path),)).fetchone() is None:
+                return  # the usual case: no write lock taken
+        finally:
+            conn.close()
+
+        def work(conn: sqlite3.Connection) -> bool:
+            conn.execute(sql, (str(path),))
+            return True
+
+        self._file_tx(work)
 
     # ------------------------------------------------------------------ state.db
 
@@ -629,9 +839,25 @@ class Retention:
         try:
             self._exchange_signal_cli(conn, now)
             due = conn.execute(
-                "SELECT id, path FROM files WHERE expires_at <= ?", (now,)
+                "SELECT id, path, ident FROM files WHERE expires_at <= ?", (now,)
             ).fetchall()
-            for fid, path in due:
+            for fid, path, ident in due:
+                # A file the agent wrote is only deleted while it is still that
+                # file. If the path was removed and made again, or overwritten
+                # by another chat, what is there now isn't ours: forget the row.
+                if ident is not None:
+                    try:
+                        same = self.file_ident(path) == ident
+                    except OSError:
+                        result.failures += 1  # can't read it now; keep the row and retry
+                        continue
+                    if not same:
+                        conn.execute("DELETE FROM files WHERE id=?", (fid,))
+                        if os.path.lexists(path):
+                            logger.info(
+                                "disappearing: a written file was changed by something else; left in place"
+                            )
+                        continue
                 try:
                     Path(path).unlink(missing_ok=True)
                 except OSError:

@@ -76,6 +76,30 @@ among them.
   `~/Documents`, `~/Desktop` and `~/Downloads`, so the sweeper fails every
   minute ("Operation not permitted" in the log) and nothing is deleted.
   Copy the script again after you update it.
+- Files the bot creates in the chat with `write_file` or `patch`, including
+  from inside `execute_code`: for example a corrected transcript it sends
+  back. The rules:
+  - The clock starts when the file is written. Writing it again never extends
+    it, and a shorter timer pulls the deadline in.
+  - Only a file the chat created is tracked. A file that was already there
+    when the bot wrote to it is left alone.
+  - A file first created in a disappearing chat is deleted even if the bot
+    meant to keep it (a new script, a new skill file). Keep such work out of
+    disappearing chats.
+  - If an ordinary chat then writes to the file with `write_file` or `patch`,
+    in whole or in part, and the write succeeds, the file becomes that
+    chat's and is kept. The timer never deletes an ordinary chat's work, so
+    don't edit a disappearing chat's file from an ordinary chat if it should
+    still disappear.
+  - A written file is only deleted while it still holds what the bot wrote
+    (checked by a hash of the content). Touching it, copying it back from a
+    backup or moving the volume doesn't save it. If the path is removed and
+    made again by something else with different content, the file now there
+    isn't the chat's and is kept. A file there with exactly the same bytes is
+    treated as the chat's and deleted.
+  - A file that can't be read at its deadline is tried again every sweep.
+  - A file is only recorded if it holds exactly what the bot's call wrote.
+    If something else wrote to the path in the same moment, it is left alone.
 - Session snapshot files and request dumps for the chat.
 - The session title, which is written from the conversation.
 
@@ -101,7 +125,7 @@ the write is refused.
 
 `scrub.py` blanks a disappearing chat's text in a *copy* of `state.db`, by the
 same rules as deletion, so tools that copy the whole database don't carry it
-past the timer. The Failure Atlas nightly export calls it on its snapshot
+past the timer. A nightly export job can call it on its snapshot
 inside the container. Roles, tool names, timings and finish reasons stay; every
 other chat keeps its text. Usage: `python3 scrub.py <copy.db> [<agent home>]`.
 
@@ -113,8 +137,40 @@ other chat keeps its text. Usage: `python3 scrub.py <copy.db> [<agent home>]`.
   `sync_turn`) still receive each turn. The built-in memory tool is blocked;
   if an agent uses an external provider, turn it off for that agent or accept
   that it keeps a copy.
-- Files a tool copies somewhere else (for example the papareo-transcribe
-  long-job folder) are that tool's job to clean up.
+- Files a tool copies somewhere else (for example a transcription plugin's
+  working folder) are that tool's job to clean up.
+- Files the bot makes with a shell command, or with any tool other than
+  `write_file` and `patch`, are not tracked. Neither are files written inside
+  a sandbox (Docker, Modal and the like) or over SSH, which this process
+  can't reach.
+- A file that existed before the chat and was edited there keeps the chat's
+  text until something else removes it.
+- A file the bot moves or renames is not followed: the moved file is kept.
+  A multi-file patch that moves or deletes any file is not followed at all,
+  so a file it creates is kept too, and any written file it names, or that
+  sits in a folder it names, stops being tracked. Moves carry older content
+  to new paths in ways that can't
+  be judged before the tool runs, and guessing wrong would delete a file
+  that was there before.
+- A multi-file patch that fails part way reports an error, so files it did
+  create are not tracked.
+- A subagent the bot starts has its own session and counts as an ordinary
+  chat: files it creates are not tracked, and its write to a tracked file
+  keeps that file.
+- When the bot rewrites its own file that has Windows line endings or a
+  byte-order mark, the file tool keeps those, so the file no longer holds
+  exactly the text the bot sent and it is kept.
+- File-writing tools from other plugins or MCP servers are not followed.
+- On a filesystem that ignores letter case, a file the bot writes again under
+  a different spelling of its name is kept.
+- A tracked file whose content is changed by something other than
+  `write_file` or `patch` (a shell command, another program) no longer holds
+  what the bot wrote, so it is kept. The log says so when that happens.
+  That holds even if the disappearing chat later rewrites the whole file: by
+  then it counts as a file that was already there.
+- If the agent restarts between starting a write and finishing it, that one
+  file is not tracked.
+- Folders the bot made to hold a file stay after the file is deleted.
 - It does not delete anything stored before it was turned on, or log lines
   written before then. It only blanks previews on log lines that name the chat
   or one of its sessions, and a brand-new session is only known after the next
