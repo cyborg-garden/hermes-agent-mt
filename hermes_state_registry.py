@@ -40,6 +40,7 @@ import contextlib
 import logging
 import os
 import threading
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Tuple
 
@@ -111,9 +112,11 @@ _entry_paths: dict[Path, Path] = {}
 
 def _open_session_db(path: Path) -> SessionDB:
     """Construct the SessionDB for *path* (call-time import avoids cycles; tests patch this)."""
-    from hermes_state import SessionDB
+    import hermes_state
 
-    return SessionDB(db_path=path)
+    # The stand-in's class, taken without its own deprecation warning: ``acquire`` has named itself.
+    # An older release's ``hermes_state``, loaded before an update, has only ``SessionDB``.
+    return (getattr(hermes_state, "_SessionDB", None) or hermes_state.SessionDB)(db_path=path)
 
 
 def _teardown(db: SessionDB) -> None:
@@ -254,8 +257,16 @@ def acquire(db_path: Optional[Path] = None) -> SessionDB:
     but stays alive for its holders, and a fresh one is opened in its place. Raises
     whatever ``SessionDB.__init__`` raises; on a replacement-open failure the registry
     holds NO entry for the path."""
+    import hermes_state
     from persistence_assembly import profile_scope, store_location
 
+    # The stand-in's one deprecation warning per process names this function, as upstream's does.
+    first_warning = getattr(hermes_state, "_first_warning", None)
+    if first_warning is not None and first_warning():
+        warnings.warn(
+            f"hermes_state_registry.acquire is deprecated and is removed in {hermes_state._REMOVAL_RELEASE}; use "
+            f"persistence_assembly.open_persistence(profile_scope()) instead ({hermes_state._MIGRATION_GUIDE}).",
+            DeprecationWarning, stacklevel=2)
     raw_path = Path(db_path) if db_path is not None else store_location(profile_scope())
     try:
         path = raw_path.resolve()

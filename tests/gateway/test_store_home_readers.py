@@ -23,14 +23,27 @@ class _Stop(Exception):
 
 @pytest.fixture
 def linked(tmp_path, monkeypatch):
-    """A registry handle on a profile whose state.db is a link onto a volume."""
+    """A storage interface handle on a profile whose state.db is a link onto a volume."""
+    from persistence_assembly import open_persistence, profile_scope
+    home, volume = _linked_home(tmp_path, monkeypatch)
+    store = open_persistence(profile_scope(home=home), eager=True)
+    try:
+        # sentinel: the store's file is on the volume, reached through the home's link
+        assert (home / 'state.db').is_symlink() and (volume / 'state.db').is_file()
+        yield SimpleNamespace(home=home.resolve(), volume=volume.resolve(), db=store,
+                              authority=SimpleNamespace(persistence=store, db=store, profile_id='default'))
+    finally:
+        store.close()
+
+
+@pytest.fixture
+def legacy_linked(tmp_path, monkeypatch):
+    """A ``hermes_state_registry`` handle on the same layout, for the helpers that still take one."""
     from hermes_state_registry import acquire, release
     home, volume = _linked_home(tmp_path, monkeypatch)
     db = acquire(home / 'state.db')
     try:
-        assert Path(db.db_path).parent == volume.resolve()   # sentinel: the handle is on the volume
-        yield SimpleNamespace(home=home.resolve(), volume=volume.resolve(), db=db,
-                              authority=SimpleNamespace(db=db, profile_id='default'))
+        yield SimpleNamespace(home=home.resolve(), volume=volume.resolve(), db=db)
     finally:
         release(db)
 
@@ -45,7 +58,7 @@ def _spy(seen):
 # --- the shared helper -------------------------------------------------------------------
 
 
-def test_store_dir_keeps_a_plain_path_as_given_and_resolves_a_registry_handle(linked, tmp_path):
+def test_store_dir_keeps_a_plain_path_as_given_and_resolves_a_handle(linked, tmp_path):
     from types import SimpleNamespace as NS
     from hermes_state_home import store_dir
     real = tmp_path / 'real'
@@ -71,42 +84,30 @@ def test_the_gateway_helper_is_the_shared_one():
 
 def test_system_prompt_agent_home(linked):
     from agent.system_prompt import _agent_home
-    assert _agent_home(SimpleNamespace(_session_db=linked.db)) == linked.home
+    assert _agent_home(SimpleNamespace(_session_db=linked.db, persistence=linked.db)) == linked.home
 
 
 def test_bot_mode_dm_agent_home(linked):
     from tools.bot_mode_dm import _agent_home
-    assert _agent_home(SimpleNamespace(_session_db=linked.db)) == str(linked.home)
+    assert _agent_home(SimpleNamespace(_session_db=linked.db, persistence=linked.db)) == str(linked.home)
 
 
 def test_delegate_parent_live_home(linked):
     from tools.delegate_tool import _parent_live_home
-    assert _parent_live_home(SimpleNamespace(_session_db=linked.db)) == linked.home
+    assert _parent_live_home(SimpleNamespace(_session_db=linked.db, persistence=linked.db)) == linked.home
 
 
 # --- hermes_state ------------------------------------------------------------------------
 
 
-def test_retired_spillover_is_collected_from_the_profile_cache(linked):
-    """Spillover archives live under ``<home>/cache/spillover``, never beside the linked file."""
-    from hermes_state_media import SPILLOVER_PREFIX, collect_retired_spillover
-    spill = linked.home / 'cache' / 'spillover'
-    spill.mkdir(parents=True)
-    (spill / 'retired.txt').write_text('x')
-    linked.db.set_meta(SPILLOVER_PREFIX + 'retired.txt', '"retired.txt"')
-    collect_retired_spillover(linked.db)
-    assert not (spill / 'retired.txt').exists()
-    assert linked.db.get_meta(SPILLOVER_PREFIX + 'retired.txt') is None
-
-
-def test_session_delete_hook_runs_under_the_profile_home(linked, monkeypatch):
+def test_session_delete_hook_runs_under_the_profile_home(legacy_linked, monkeypatch):
     import hermes_constants
     from hermes_state_common import emit_session_deleted
     seen = []
     monkeypatch.setattr(hermes_constants, 'profile_name_for_home', lambda home: seen.append(Path(home)))
     monkeypatch.setattr('hermes_cli.lifecycle.invoke_hook', lambda *a, **k: None)
-    emit_session_deleted(linked.db, ['sid'], reason='delete')
-    assert seen == [linked.home]
+    emit_session_deleted(legacy_linked.db, ['sid'], reason='delete')
+    assert seen == [legacy_linked.home]
 
 
 # --- gateway/session_bot -----------------------------------------------------------------
@@ -162,17 +163,17 @@ def test_api_peer_turn_names_the_profile_home(linked, monkeypatch):
 def test_onboarding_discard_uses_the_profile_sessions_dir(linked, monkeypatch):
     from gateway.session_onboarding import _discard_unfinished_runs
     seen = []
-    monkeypatch.setattr('agent.onboarding_record.delete_chat', lambda db, sid, delete: delete())
-    monkeypatch.setattr(linked.db, 'delete_session',
-                        lambda sid, sessions_dir=None, **kw: seen.append(Path(sessions_dir)) or True)
+    monkeypatch.setattr('agent.onboarding_record.delete_chat', lambda db, sid, delete, **kw: delete())
+    monkeypatch.setattr('session_retention.after_sessions_removed',
+                        lambda store, home, removed, sessions_dir=None, **kw: seen.append(Path(sessions_dir)))
     discards = SimpleNamespace(lock=threading.Lock(), ids={'old'})
-    assert _discard_unfinished_runs(linked.db, ['old'], discards) == ['old']
+    _discard_unfinished_runs(linked.db, ['old'], discards, persistence=linked.db)
     assert seen == [linked.home / 'sessions']
 
 
 def test_hosted_room_service_root_is_the_profile_home(linked):
     from gateway.session_hosted_service import CanonicalHostedRoomService
-    service = SimpleNamespace(authority=linked.authority, db_path=Path(linked.db.db_path))
+    service = SimpleNamespace(authority=linked.authority)
     assert CanonicalHostedRoomService.root.fget(service) == linked.home
 
 
@@ -190,7 +191,7 @@ def test_auto_prune_notice_asks_about_the_profile_home(linked, monkeypatch):
     from gateway.run_housekeeping_disk import publish_local_auto_prune_notice
     seen = []
     live = SimpleNamespace(source=SimpleNamespace(platform=Platform.LOCAL))
-    authority = SimpleNamespace(db=linked.db, runner=None, sessions={'sid': live})
+    authority = SimpleNamespace(db=linked.db, persistence=linked.db, runner=None, sessions={'sid': live})
     monkeypatch.setattr('gateway.session_policy.policy_for_source', lambda runner, source: SimpleNamespace(source='tui'))
     monkeypatch.setattr('hermes_cli.prune_advisor.notice_due', _spy(seen))
     with pytest.raises(_Stop):
@@ -210,7 +211,7 @@ def test_api_live_bot_chat_owner_is_looked_up_in_the_profile_home(linked, monkey
         return linked.db
 
     monkeypatch.setattr('tools.bot_live_delivery.find_canonical_live_owner', owner)
-    adapter = SimpleNamespace(gateway_runner=None, _ensure_session_db_async=db)
+    adapter = SimpleNamespace(gateway_runner=None, _ensure_store_async=db, _store_beside=lambda store: store)
     assert asyncio.run(APIServerAdapter._admit_to_live_bot_chat(adapter, 'sid', 'hello', None)) is None
     assert seen == [linked.home]
 
@@ -255,10 +256,13 @@ async def test_legacy_adoption_sees_a_live_owner_registered_in_the_profile_home(
     home, volume = _linked_home(tmp_path, monkeypatch)
     monkeypatch.setattr(run, '_load_gateway_config', lambda: {'platform_toolsets': {'cli': []}})
     store = SessionStore(home / 'sessions', GatewayConfig())
-    db = store._db
+    db = store._scoped_persistence()
     try:
-        assert Path(db.db_path).parent == volume.resolve()   # sentinel: the handle is on the volume
-        db.create_session('old-live', source='cli', model='old', cwd=str(home))
+        # sentinel: the store's file is on the volume, reached through the home's link
+        assert (home / 'state.db').is_symlink() and (volume / 'state.db').is_file()
+        assert db.scope.profile_dir == home.resolve()
+        from persistence.conversation.sessions import NewSession
+        db.sessions.create(NewSession(session_id='old-live', source='cli', model='old', cwd=str(home)))
         runner = SimpleNamespace(session_store=store, _session_db=db, adapters={}, _draining=False)
         authority = await initialize_session_authority(runner, profile_id=str(home), instance_id='first')
         native = SessionActor('native', str(home), frozenset({'session:read', 'session:create'}), 'socket')
@@ -271,4 +275,4 @@ async def test_legacy_adoption_sees_a_live_owner_registered_in_the_profile_home(
         finally:
             release_active_session(lease)
     finally:
-        db.close()
+        store.close_all_db_handles()

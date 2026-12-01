@@ -100,33 +100,34 @@ def test_main_db_link_owned_by_another_user_fails_closed(tmp_path, monkeypatch, 
     assert stat.S_IMODE(target.stat().st_mode) == 0o666
 
 
-def test_holder_open_refuses_dangling_link(tmp_path):
-    """A state.db link whose target is missing (an unmounted volume) fails closed instead of SQLite creating a store
-    behind it."""
-    target = tmp_path / "unmounted" / "state.db"
+def test_holder_open_follows_the_operators_dangling_link(tmp_path):
+    """mt: a state.db link this user owns whose target does not exist yet opens, and SQLite creates the store
+    behind it. The fork's state-volume layout makes the link before the store's first boot; upstream refuses a
+    dangling link. A link or target owned by anyone else is still refused (the tests above)."""
+    target = tmp_path / "volume" / "state.db"
     target.parent.mkdir()
     link = tmp_path / "state.db"
     link.symlink_to(target)
 
-    with pytest.raises(OSError):
-        StoreHolder(db_path=link)
+    StoreHolder(db_path=link).close()
 
-    assert not target.exists()
+    assert target.is_file() and link.is_symlink()
 
 
-def test_registry_refuses_dangling_link_before_resolving_it(tmp_path):
-    """The shared registry resolves the path before the holder sees it, so it judges the link first: a dangling one
-    never gets a store created behind it."""
-    target = tmp_path / "unmounted" / "state.db"
+def test_registry_follows_the_operators_dangling_link(tmp_path):
+    """mt: the shared registry judges the link before it resolves the path, and lets this user's dangling link
+    through to the store created behind it."""
+    target = tmp_path / "volume" / "state.db"
     target.parent.mkdir()
     link = tmp_path / "state.db"
     link.symlink_to(target)
 
-    with pytest.raises(OSError) as exc_info:
-        _registry.acquire(link)
-
-    assert exc_info.value.errno == errno.ELOOP
-    assert not target.exists()
+    holder = _registry.acquire(link)
+    try:
+        assert Path(holder.db_path) == target.resolve()
+    finally:
+        _registry.release_or_close(holder)
+    assert target.is_file() and link.is_symlink()
 
 
 def test_registry_opens_through_operator_store_link(tmp_path):

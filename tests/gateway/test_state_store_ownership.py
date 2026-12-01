@@ -233,7 +233,10 @@ async def test_gateway_boots_on_a_store_linked_onto_a_volume(tmp_path, monkeypat
         await initialize_gateway_runtime(runner)
         authority = runner.session_authority
         assert authority is not None
-        assert authority_persistence(authority).scope.profile_dir == volume.resolve()
+        # The scope names the profile home, where readers find config, sessions/ and cache/;
+        # only the store's file lives on the volume.
+        assert authority_persistence(authority).scope.profile_dir == home.resolve()
+        assert (volume / 'state.db').is_file()
         assert Path(authority.profile_id) == home.resolve()
         from gateway.session_authorities import authority_for_home
         assert authority_for_home(runner, home) is authority
