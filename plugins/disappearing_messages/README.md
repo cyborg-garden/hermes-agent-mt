@@ -176,6 +176,9 @@ other chat keeps its text. Usage: `python3 scrub.py <copy.db> [<agent home>]`.
   what the bot wrote, so it is kept. The log says so when that happens.
   That holds even if the disappearing chat later rewrites the whole file: by
   then it counts as a file that was already there.
+  The one gap: a change that lands in the moment between the bot starting
+  an edit of its own tracked file and finishing it is taken as part of that
+  edit, and the file stays on the timer.
 - If the agent restarts between starting a write and finishing it, that one
   file is not tracked.
 - Folders the bot made to hold a file stay after the file is deleted.
