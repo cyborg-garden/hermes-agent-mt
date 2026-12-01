@@ -41,7 +41,7 @@ def legacy_router(scope: str, text: str, extra: dict) -> str:
     if scope == "subagent":
         return TIER_PREMIUM
     from plugins.intelligent_routing.registration import probe_route
-    kwargs = {"platform": extra.get("platform", "cli")}
+    kwargs = {"platform": extra.get("platform", "cli"), "mode": "legacy"}
     if extra.get("public"):
         kwargs["is_public_facing"] = True
     return probe_route(text, **kwargs)["tier"]

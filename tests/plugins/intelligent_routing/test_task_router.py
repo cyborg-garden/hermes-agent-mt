@@ -54,6 +54,48 @@ def test_legacy_never_routed_a_subagent_cheap():
     assert score(legacy_router, SUBAGENT_CASES)["cheap->cheap"] == 0
 
 
+def test_legacy_baseline_is_the_legacy_classifier():
+    """The baseline row scores the length-gated classifier itself, not the task router."""
+    from plugins.intelligent_routing.classifier import TurnSignals, decide_tier
+    from plugins.intelligent_routing.registration import _strip_sender_prefix
+
+    def direct(text, extra):
+        background = extra.get("platform") == "cron"
+        return decide_tier(TurnSignals(
+            user_message=_strip_sender_prefix(text),
+            is_interactive=not background, is_background=background,
+            is_public_facing=bool(extra.get("public")),
+        ))
+
+    for scope, _, text, extra in TURN_CASES:
+        assert legacy_router(scope, text, extra) == direct(text, extra), text[:80]
+    assert any(legacy_router(s, t, e) != task_router(s, t, e) for s, _, t, e in TURN_CASES)
+
+
+def test_readme_table_matches_the_eval():
+    """Every row of the README results table is what the eval prints today."""
+    from pathlib import Path
+
+    import plugins.intelligent_routing as plugin
+
+    def row(router, cases):
+        r = score(router, cases)
+        premium = r["premium->premium"] + r["premium->cheap"]
+        cheap_ok = r["cheap->cheap"] + r["cheap->premium"]
+        caught = f"{r['cheap->cheap']} / {cheap_ok}" if cheap_ok else "(none)"
+        return [f"{r['premium->cheap']} / {premium}", caught, f"{r['cheap_share']:.0%}"]
+
+    expected = {name: row(task_router, cases) for name, cases in GATED.items()}
+    expected["legacy classifier, dev"] = row(legacy_router, ALL_CASES)
+    readme = (Path(plugin.__file__).parent / "README.md").read_text(encoding="utf-8")
+    found = {}
+    for line in readme.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) == 4 and cells[0] in expected:
+            found[cells[0]] = cells[1:]
+    assert found == expected
+
+
 # ── targeted behaviour ──
 
 def _tier(text, **kw):
