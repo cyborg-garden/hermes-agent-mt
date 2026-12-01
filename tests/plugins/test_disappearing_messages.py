@@ -1737,3 +1737,55 @@ def test_an_ordinary_multi_file_patch_that_failed_part_way_still_lets_go(plugin,
     plugin._on_pre_tool_call(tool_name="patch", args=args, session_id="s2", tool_call_id="p")
     plugin._on_post_tool_call(tool_name="patch", args=args, session_id="s2", tool_call_id="p", status="error")
     assert not env.r.tracks_file(str(f))
+
+
+def test_a_patch_we_do_not_follow_lets_go_again_after_it_ran(plugin, env, tmp_path):
+    """A disappearing chat's write can be recorded while the patch waits its turn."""
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "draft.txt"
+    move = _patch(f"*** Move File: {tmp_path / 'older.txt'} -> {f}")
+    plugin._on_pre_tool_call(tool_name="patch", args=move, session_id="s2", tool_call_id="m")
+    _write(plugin, f)  # recorded after the patch's first look
+    assert env.r.tracks_file(str(f))
+    plugin._on_post_tool_call(tool_name="patch", args=move, session_id="s2", tool_call_id="m", status="ok")
+    _at(env, T0 + 10 ** 6)
+    assert f.exists()
+
+
+def test_an_ordinary_edit_that_wrote_and_then_reported_an_error_still_lets_go(plugin, env, tmp_path):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "plan.md"
+    _write(plugin, f)
+    mine = {"path": str(f), "old_string": "corrected", "new_string": "CORRECTED"}
+    theirs = {"path": str(f), "old_string": "transcript", "new_string": "plan"}
+    plugin._on_pre_tool_call(tool_name="patch", args=mine, session_id="s1", tool_call_id="p1")
+    plugin._on_pre_tool_call(tool_name="patch", args=theirs, session_id="s2", tool_call_id="p2")
+    f.write_text("CORRECTED transcript")
+    f.write_text("CORRECTED plan")  # the ordinary chat's edit lands, then its check fails
+    plugin._on_post_tool_call(tool_name="patch", args=mine, session_id="s1", tool_call_id="p1", status="ok")
+    plugin._on_post_tool_call(tool_name="patch", args=theirs, session_id="s2", tool_call_id="p2", status="error")
+    _at(env, T0 + 10 ** 6)
+    assert f.exists()
+
+
+def test_an_ordinary_chats_write_under_another_spelling_lets_go(plugin, env, tmp_path):
+    _session(env, "s1")
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "draft.txt"
+    _write(plugin, f)
+    env.r.forget_file(str(tmp_path / "DRAFT.txt"), written_only=True)
+    assert not env.r.tracks_file(str(f))
+
+
+def test_letting_go_by_spelling_leaves_an_attachment_alone(env, tmp_path):
+    f = tmp_path / "voice.ogg"
+    f.write_text("x")
+    env.r.observe("signal", GROUP, 120, [str(f)], sender="someone")
+    env.r.forget_file(str(tmp_path / "VOICE.ogg"), written_only=True)
+    env.r.forget_file(str(f), written_only=True)
+    _at(env, T0 + 10 ** 6)
+    assert not f.exists()

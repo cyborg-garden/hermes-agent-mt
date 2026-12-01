@@ -145,6 +145,8 @@ other chat keeps its text. Usage: `python3 scrub.py <copy.db> [<agent home>]`.
   can't reach.
 - A file that existed before the chat and was edited there keeps the chat's
   text until something else removes it.
+- A tracked file that a second disappearing chat rewrites is deleted on
+  whichever of the two deadlines comes first.
 - A file the bot moves or renames is not followed: the moved file is kept.
   A multi-file patch that moves or deletes any file is not followed at all,
   so a file it creates is kept too, and any written file it names, or that

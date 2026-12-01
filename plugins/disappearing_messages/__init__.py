@@ -197,7 +197,7 @@ def _on_pre_gateway_dispatch(event: Any = None, gateway: Any = None, session_sto
 
 
 # What a file-tool call may do to one path.
-NEW, TOUCH, RELEASE = "new", "touch", "release"
+NEW, TOUCH, RELEASE, UNDER = "new", "touch", "release", "under"
 ANYWAY = "anyway"  # in a RELEASE step's third slot: release whatever the tool reports
 # (what, path, ident of what the call writes there, when it writes the whole file)
 _Step = Tuple[str, str, Optional[str]]
@@ -330,6 +330,9 @@ def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
             r.forget_under(unfollowed)
         except Exception:
             logger.warning("disappearing: could not read the ledger for a file write", exc_info=True)
+        # And again once it has run: a disappearing chat's write to one of
+        # these paths can be recorded while this call waits its turn.
+        steps.extend((UNDER, path, None) for path in unfollowed)
     for path, whole in targets:
         expected = r.text_ident(whole) if whole is not None else None
         exists = os.path.lexists(path)
@@ -346,7 +349,17 @@ def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
         if not timed:
             # A multi-file patch can fail part way with this file already
             # rewritten, so for one of those the release doesn't wait for "ok".
-            steps.append((RELEASE, path, ANYWAY if multi else None))
+            # A single edit can also report an error after it wrote (its check
+            # afterwards failed), so for a file we track we note what it held
+            # before: an error with the content changed is still a write.
+            before = ANYWAY if multi else None
+            if tool_name == "patch" and not multi and exists:
+                try:
+                    if r.has_written_row(path):
+                        before = r.file_ident(path)
+                except Exception:
+                    logger.warning("disappearing: could not read the ledger for a file write", exc_info=True)
+            steps.append((RELEASE, path, before))
         # Decided without the ledger, so a busy ledger can't leave a new file untracked.
         if not exists and timed and expected is not None:
             steps.append((NEW, path, expected))
@@ -376,8 +389,14 @@ def _on_post_tool_call(tool_name: str = "", session_id: str = "", tool_call_id: 
     for what, path, expected in steps:
         try:
             r = _get()
+            if what == UNDER:
+                r.forget_under([path])
+                continue
             if what == RELEASE:
                 if status == "ok" or expected == ANYWAY:
+                    r.forget_file(path, written_only=True)
+                elif expected is not None and r.file_ident(path) != expected:
+                    # Reported an error, but the file isn't what it was: it wrote.
                     r.forget_file(path, written_only=True)
                 else:
                     # Failed, blocked, cancelled or timed out: still ours unless it changed anyway.
