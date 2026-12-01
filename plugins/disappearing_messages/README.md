@@ -145,6 +145,8 @@ other chat keeps its text. Usage: `python3 scrub.py <copy.db> [<agent home>]`.
   can't reach.
 - A file that existed before the chat and was edited there keeps the chat's
   text until something else removes it.
+- A tracked file that a second disappearing chat rewrites is deleted on
+  whichever of the two deadlines comes first.
 - A file the bot moves or renames is not followed: the moved file is kept.
   A multi-file patch that moves or deletes any file is not followed at all,
   so a file it creates is kept too, and any written file it names, or that
@@ -163,11 +165,20 @@ other chat keeps its text. Usage: `python3 scrub.py <copy.db> [<agent home>]`.
 - File-writing tools from other plugins or MCP servers are not followed.
 - On a filesystem that ignores letter case, a file the bot writes again under
   a different spelling of its name is kept.
+- An ordinary chat's write releases a tracked file whose name differs from
+  the written one only by letter case, on every filesystem. Where case
+  matters those are two files, and the tracked one is kept.
+- If an ordinary chat's write or edit of a tracked file fails while the
+  disappearing chat rewrites the same file, the file is kept. So is a
+  tracked file an ordinary chat's call timed out on or was cancelled on.
 - A tracked file whose content is changed by something other than
   `write_file` or `patch` (a shell command, another program) no longer holds
   what the bot wrote, so it is kept. The log says so when that happens.
   That holds even if the disappearing chat later rewrites the whole file: by
   then it counts as a file that was already there.
+  The one gap: a change that lands in the moment between the bot starting
+  an edit of its own tracked file and finishing it is taken as part of that
+  edit, and the file stays on the timer.
 - If the agent restarts between starting a write and finishing it, that one
   file is not tracked.
 - Folders the bot made to hold a file stay after the file is deleted.

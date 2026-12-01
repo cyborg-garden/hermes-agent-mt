@@ -197,8 +197,11 @@ def _on_pre_gateway_dispatch(event: Any = None, gateway: Any = None, session_sto
 
 
 # What a file-tool call may do to one path.
-NEW, TOUCH, RELEASE = "new", "touch", "release"
+NEW, TOUCH, RELEASE, UNDER = "new", "touch", "release", "under"
 ANYWAY = "anyway"  # in a RELEASE step's third slot: release whatever the tool reports
+# Reported when the harness stopped waiting for a call. The tool may still
+# write after this, so an ordinary chat's call lets go of the file now.
+STILL_RUNNING = frozenset({"timeout", "cancelled"})
 # (what, path, ident of what the call writes there, when it writes the whole file)
 _Step = Tuple[str, str, Optional[str]]
 
@@ -330,6 +333,9 @@ def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
             r.forget_under(unfollowed)
         except Exception:
             logger.warning("disappearing: could not read the ledger for a file write", exc_info=True)
+        # And again once it has run: a disappearing chat's write to one of
+        # these paths can be recorded while this call waits its turn.
+        steps.extend((UNDER, path, None) for path in unfollowed)
     for path, whole in targets:
         expected = r.text_ident(whole) if whole is not None else None
         exists = os.path.lexists(path)
@@ -346,7 +352,18 @@ def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
         if not timed:
             # A multi-file patch can fail part way with this file already
             # rewritten, so for one of those the release doesn't wait for "ok".
-            steps.append((RELEASE, path, ANYWAY if multi else None))
+            # A single call can also report an error after it wrote (a check
+            # afterwards failed, a write stopped part way), so we note what
+            # the file held before: an error with the content changed is
+            # treated as a write. Noted whether or not the file is tracked
+            # yet, for the reason above.
+            before = ANYWAY if multi else None
+            if not multi and exists:
+                try:
+                    before = r.file_ident(path)
+                except Exception:
+                    before = None  # unreadable: an error then leaves the file on the timer
+            steps.append((RELEASE, path, before))
         # Decided without the ledger, so a busy ledger can't leave a new file untracked.
         if not exists and timed and expected is not None:
             steps.append((NEW, path, expected))
@@ -373,11 +390,27 @@ def _on_post_tool_call(tool_name: str = "", session_id: str = "", tool_call_id: 
     if not pending:
         return None
     platform, chat_id, steps = pending
+    if status in STILL_RUNNING and platform is None:
+        # The tool reports again when it does finish. An ordinary chat's
+        # call lets go of its paths a second time then: a disappearing chat
+        # may have made a file there in between, which the late write lands on.
+        late = [(what, path, ANYWAY) for what, path, _ in steps if what in (RELEASE, UNDER)]
+        if late:
+            with _pending_lock:
+                while len(_pending_writes) >= MAX_PENDING_WRITES:
+                    _pending_writes.pop(next(iter(_pending_writes)))
+                _pending_writes[_write_key(session_id, tool_call_id, tool_name)] = (None, None, late)
     for what, path, expected in steps:
         try:
             r = _get()
+            if what == UNDER:
+                r.forget_under([path])
+                continue
             if what == RELEASE:
-                if status == "ok" or expected == ANYWAY:
+                if status == "ok" or expected == ANYWAY or status in STILL_RUNNING:
+                    r.forget_file(path, written_only=True)
+                elif expected is not None and r.file_ident(path) != expected:
+                    # Reported an error, but the file isn't what it was: it wrote.
                     r.forget_file(path, written_only=True)
                 else:
                     # Failed, blocked, cancelled or timed out: still ours unless it changed anyway.

@@ -575,18 +575,29 @@ class Retention:
         """Stop tracking ``path``, whatever is there.
 
         ``written_only`` keeps an inbound attachment's row: that file is the
-        chat's whoever edits it.
+        chat's whoever edits it. It is the release an ordinary chat's write
+        makes, so like ``forget_under`` it ignores letter case: on a
+        filesystem that does too, the same file can be named two ways.
         """
-        sql = "DELETE FROM files WHERE path=?" + (" AND ident IS NOT NULL" if written_only else "")
+        want = os.path.normpath(str(path)).casefold()
+
+        def matching(conn: sqlite3.Connection) -> List[Tuple[str]]:
+            if not written_only:
+                return conn.execute("SELECT id FROM files WHERE path=?", (str(path),)).fetchall()
+            return [
+                (fid,) for fid, p in conn.execute("SELECT id, path FROM files WHERE ident IS NOT NULL")
+                if os.path.normpath(p).casefold() == want
+            ]
+
         conn = self._ledger()
         try:
-            if conn.execute("SELECT 1 FROM files WHERE path=? LIMIT 1", (str(path),)).fetchone() is None:
+            if not matching(conn):
                 return  # the usual case: no write lock taken
         finally:
             conn.close()
 
         def work(conn: sqlite3.Connection) -> bool:
-            conn.execute(sql, (str(path),))
+            conn.executemany("DELETE FROM files WHERE id=?", matching(conn))  # looked up again under the lock
             return True
 
         self._file_tx(work)
