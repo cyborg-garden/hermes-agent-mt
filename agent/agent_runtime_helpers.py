@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from hermes_cli.timeouts import get_provider_request_timeout
-from agent.message_sanitization import _FULL_ARGS_LOG_BOUND, coerce_tool_name
+from agent.message_sanitization import coerce_tool_name
 from session_rules.turns import coalesce_tool_call_id, tool_call_id_variants, tool_result_id_variants
 from agent.cache_bounds import publish_lru
 from agent.agent_init_session import agent_interface
@@ -130,7 +130,8 @@ def _trajectory_tool_call_turn(msg: dict[str, Any]) -> str:
         try:
             arguments = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
         except json.JSONDecodeError:
-            logger.warning("Unexpected invalid JSON in trajectory conversion: %s", raw_args[:100])
+            logger.warning("Unexpected invalid JSON in trajectory conversion: tool=%s args_len=%d",
+                           tool_call["function"].get("name"), len(str(raw_args)))
             arguments = {}
         tool_call_json = {"name": tool_call["function"]["name"], "arguments": arguments}
         content += f"<tool_call>\n{json.dumps(tool_call_json, ensure_ascii=False)}\n</tool_call>\n"
@@ -278,13 +279,13 @@ def sanitize_tool_call_arguments(
             # format) and insert a duplicate stub that itself becomes an orphan (#58168).
             tool_call_id = _ra().AIAgent._get_tool_call_id_static(tool_call) or None
             function_name = function.get("name", "?")
-            # Log the FULL (bounded) argument string: we are about to overwrite the only copy, which
-            # may hold real user content from a truncated write_file/patch.
+            # The length only: arguments are conversation content (possibly protected
+            # transcript text), which never goes to a log.
             log.warning(
                 "Corrupted tool_call arguments repaired before request "
                 "(session=%s, message_index=%s, tool_call_id=%s, function=%s, "
-                "original_arguments=%r)", session_id or "-", message_index, tool_call_id or "-",
-                function_name, arguments[:_FULL_ARGS_LOG_BOUND],
+                "args_len=%d)", session_id or "-", message_index, tool_call_id or "-",
+                function_name, len(arguments),
             )
             function["arguments"] = "{}"
             # The persisted row for a stamped dict still holds the corrupted args; pop the
@@ -986,45 +987,10 @@ def restore_primary_runtime(agent) -> bool:
     # not be gated on _fallback_activated (the override never sets it) or on the
     # cooldown (that gate would leak the cheap model past its turn — see
     # audit Blocker 1). Falls through to the shared rebuild body below.
-    _override_revert = bool(getattr(agent, "_routing_override_active", False))
-    if _override_revert:
-        _saved = getattr(agent, "_routing_override_saved_primary", None)
-        if isinstance(_saved, dict):
-            agent._primary_runtime = _saved
-        # Revert any turn-scoped request-body params (e.g. {"think": false}
-        # applied for a local cheap tier). Three states, not two: _UNTOUCHED
-        # means the routed turn never wrote extra_body (the default, since
-        # routing.cheap_extra_body is empty unless configured) and must be left
-        # strictly alone — popping there destroyed the primary provider's own
-        # body params for the rest of the session. _NOT_SET means the key did
-        # not exist before the routed turn, so we remove it rather than leaving
-        # {} behind. Anything else is the pre-turn value to reinstate.
-        #
-        # Act on the dict apply_routing_override actually mutated, NOT on a
-        # fresh read of agent.request_overrides: the gateway assigns a new
-        # per-turn overrides dict onto the cached agent before this revert runs.
-        try:
-            from agent.routing_override import _NOT_SET, _UNTOUCHED
-
-            _saved_eb = getattr(
-                agent, "_routing_override_saved_extra_body", _UNTOUCHED
-            )
-            _overrides = getattr(agent, "_routing_override_overrides_ref", None)
-            if _saved_eb is not _UNTOUCHED and isinstance(_overrides, dict):
-                if _saved_eb is _NOT_SET:
-                    _overrides.pop("extra_body", None)
-                else:
-                    _overrides["extra_body"] = _saved_eb
-        except Exception:
-            pass
-
-        # Clear the scoping state so this runs exactly once.
-        agent._routing_override_active = False
-        agent._routing_override_saved_primary = None
-        agent._routing_override_saved_extra_body = None
-        agent._routing_override_overrides_ref = None
-        # Do NOT return here — proceed to rebuild the runtime from the restored
-        # (premium) _primary_runtime via the shared body below.
+    # Then falls through to rebuild the runtime from the restored (premium) _primary_runtime
+    # via the shared body below. The revert itself lives in agent/routing_override.py.
+    from agent.routing_override import revert_routing_override
+    _override_revert = revert_routing_override(agent)
 
     if not _override_revert and not agent._fallback_activated:
         # Reset the index even without activation: a failed _try_activate_fallback() can strand
@@ -3305,8 +3271,7 @@ def apply_pending_steer_to_tool_results(agent, messages: list, num_tool_msgs: in
         return
     messages.append(steer_user_row(steer_text))
     _ra().logger.info(
-        "Delivered /steer to agent after tool batch (%d chars) as new user message: %s", len(steer_text),
-        steer_text[:120] + ("..." if len(steer_text) > 120 else ""),
+        "Delivered /steer to agent after tool batch (%d chars) as new user message", len(steer_text),
     )
 
 

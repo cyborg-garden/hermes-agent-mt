@@ -89,6 +89,9 @@ def _gateway_origin_json(agent: "AIAgent") -> Optional[str]:
         return None
 
 
+# Installs the protected-session egress hooks (httpx, requests, urllib, aiohttp,
+# botocore, thread context) once per process. See agent/protected_session.py.
+import agent.protected_session
 from agent.iteration_budget import IterationBudget
 from hermes_cli.env_loader import load_hermes_dotenv
 from hermes_cli.timeouts import get_provider_request_timeout, get_provider_stale_timeout
@@ -433,6 +436,10 @@ class AIAgent(
 
         # Turn counter (added after reset_session_state was first written — #2635)
         self._user_turn_count = 0
+        # A new session starts unflagged; a protected one is re-read from its
+        # record (or its history rescanned) at the next turn start.
+        from agent.protected_session import reset_for_new_session
+        reset_for_new_session(self)
         # The drifted-prompt compaction INFO is once per session, so a /new or /resume re-arms it.
         self._compaction_prompt_drift_logged = False
         # Who wrote the current turn. build_turn_context() sets it at the start of every turn.
@@ -1286,7 +1293,7 @@ class AIAgent(
 
     _interruptible_api_call = _forward("agent.chat_completion_helpers", "interruptible_api_call")
     _interruptible_streaming_api_call = _forward("agent.chat_completion_helpers", "interruptible_streaming_api_call")
-    _try_activate_fallback = _forward("agent.chat_completion_helpers", "try_activate_fallback")
+    _try_activate_fallback = _forward("agent.routing_override", "try_activate_fallback")
 
     def _has_pending_fallback(self) -> bool:
         """Whether a fallback provider remains (mirrors ``try_activate_fallback``'s guard) — gates the
@@ -1294,6 +1301,10 @@ class AIAgent(
 
         See #17446.
         """
+        if getattr(self, "_routing_escalate_pending", False) is True and isinstance(
+            getattr(self, "_routing_escalation_target", None), dict
+        ):
+            return True  # a cheap-routed turn escalates to its primary first
         return getattr(self, "_fallback_index", 0) < len(getattr(self, "_fallback_chain", None) or [])
 
     _restore_primary_runtime = _forward("agent.agent_runtime_helpers", "restore_primary_runtime")

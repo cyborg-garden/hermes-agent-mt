@@ -2911,7 +2911,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             if human_delay > 0:
                 await asyncio.sleep(human_delay)
             try:
-                logger.info("[%s] Sending image: %s (alt=%d chars)", self.name,
+                logger.info("[%s] Sending image: %s (alt_len=%d)", self.name,
                             safe_url_for_log(image_url), len(alt_text or ""))
                 if image_url.startswith("file://"):
                     from urllib.request import url2pathname
