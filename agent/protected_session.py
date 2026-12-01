@@ -180,12 +180,67 @@ def mark_protected(agent: Any, source: str = "scan") -> None:
         logger.info("protected session: flag set (source=%s, session=%s)", source, sid)
 
 
+def _flag_verbs(db: Any) -> Optional[tuple]:
+    """``(mark, read)`` for the sticky flag on store ``db``, None when it keeps none.
+
+    A store with its own verbs (a worker's RuntimeSessionStore) answers through them;
+    the storage interface handle answers through its ``sessions`` repository."""
+    mark, read = getattr(db, "mark_session_protected", None), getattr(db, "session_is_protected", None)
+    if callable(mark) or callable(read):
+        return mark, read
+    sessions = getattr(db, "sessions", None)
+    if sessions is None or not callable(getattr(sessions, "get", None)):
+        return None
+
+    def _mark(session_id: str) -> None:
+        sessions.patch_model_config(session_id, {"_protected": True})
+
+    def _read(session_id: str, max_hops: int = 64) -> bool:
+        seen: set = set()
+        sid = session_id
+        while sid and sid not in seen and len(seen) < max_hops:
+            seen.add(sid)
+            record = sessions.get(sid)
+            if record is None:
+                return False
+            config = getattr(record, "model_config", None)
+            if isinstance(config, dict) and config.get("_protected") is True:
+                return True
+            sid = getattr(record, "parent_session_id", None)
+        return False
+
+    return _mark, _read
+
+
+def store_keeps_flag(db: Any) -> bool:
+    """Whether store ``db`` can record and answer the sticky flag."""
+    return db is not None and _flag_verbs(db) is not None
+
+
+def store_mark_protected(db: Any, session_id: str) -> None:
+    """Set the sticky ``_protected`` flag on a session's record; nothing clears it."""
+    verbs = _flag_verbs(db)
+    if verbs is None or not callable(verbs[0]):
+        raise AttributeError("store keeps no protected flag")
+    verbs[0](session_id)
+
+
+def store_is_protected(db: Any, session_id: str) -> Any:
+    """Whether this session or any ancestor (compression continuation, branch source,
+    delegating parent) carries the flag. A store that cannot answer raises, which
+    callers treat as protected."""
+    verbs = _flag_verbs(db)
+    if verbs is None or not callable(verbs[1]):
+        raise AttributeError("store keeps no protected flag")
+    return verbs[1](session_id)
+
+
 def _persist(agent: Any, sid: Any) -> None:
     db = getattr(agent, "_session_db", None)
-    if not sid or db is None or not hasattr(db, "mark_session_protected"):
-        return
     try:
-        db.mark_session_protected(sid)
+        if not sid or not store_keeps_flag(db):
+            return
+        store_mark_protected(db, sid)
         agent._protected_persisted_sid = sid
     except Exception:
         logger.debug("protected session: could not persist the flag", exc_info=True)
@@ -200,10 +255,10 @@ def load_persisted(agent: Any) -> bool:
     if not sid or getattr(agent, "_protected_checked_sid", None) == sid:
         return False
     db = getattr(agent, "_session_db", None)
-    if db is None or not hasattr(db, "session_is_protected"):
-        return False
     try:
-        hit = db.session_is_protected(sid) is True
+        if not store_keeps_flag(db):
+            return False
+        hit = store_is_protected(db, sid) is True
     except Exception:
         logger.debug("protected session: could not read the flag", exc_info=True)
         return False
@@ -267,9 +322,8 @@ def skip_side_task(name: str, agent: Any = None, *texts: Any, session_db: Any = 
             hit = scan(agent, list(texts), source=name) if texts else is_protected(agent)
         else:
             hit = is_protected() or (bool(texts) and scan_running(*texts, source=name))
-        if not hit and session_db is not None and session_id \
-                and hasattr(session_db, "session_is_protected"):
-            hit = session_db.session_is_protected(session_id) is True
+        if not hit and session_id and store_keeps_flag(session_db):
+            hit = store_is_protected(session_db, session_id) is True
     except Exception:  # health: allow BLE001 -- fail closed: the side task is skipped
         hit = True
     if hit:
@@ -512,7 +566,7 @@ def session_id_is_protected(session_id: Any, session_db: Any = None) -> bool:
     if session_id in _PROTECTED_SIDS:
         return True
     try:
-        return session_db is not None and session_db.session_is_protected(session_id) is True
+        return session_db is not None and store_is_protected(session_db, session_id) is True
     except Exception:  # health: allow BLE001 -- fail closed: an error counts as protected (agent/protected_session.py)
         return True
 
@@ -551,7 +605,7 @@ def protected_chat(session_db: Any = None, session_id: Any = None, *,
     if protected is None:
         try:
             hit = bool(session_id) and session_db is not None and \
-                session_db.session_is_protected(session_id) is True
+                store_is_protected(session_db, session_id) is True
         except Exception:  # health: allow BLE001 -- fail closed: an unreadable record runs the hook protected
             hit = True  # cannot tell: fail closed
     if not hit:

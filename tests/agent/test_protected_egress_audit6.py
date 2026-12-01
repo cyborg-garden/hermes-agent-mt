@@ -213,20 +213,36 @@ def test_B3_local_engine_text_does_not_mark():
 
 # ── follow-ups ───────────────────────────────────────────────────────────────
 
+def _store(home):
+    """A storage interface handle on the store in ``home``."""
+    from persistence_assembly import open_persistence, profile_scope
+    return open_persistence(profile_scope(home=home), eager=True)
+
+
+def _new_session(store, session_id, source="cli", **fields):
+    from persistence.conversation.sessions import NewSession
+    store.sessions.create(NewSession(session_id=session_id, source=source, **fields))
+
+
+def _say(store, session_id, text):
+    from persistence.conversation.messages import NewMessage
+    store.messages.append(session_id, NewMessage(role="user", content=text))
+
+
 def test_session_search_hides_protected_sessions_from_unprotected_ones(tmp_path):
-    from hermes_state import SessionDB
     from tools.session_search_tool import session_search
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session(session_id="prot", source="cli", model="m")
-    db.append_message("prot", "user", "the garden plan")
-    db.mark_session_protected("prot")
-    db.create_session(session_id="open", source="cli", model="m")
-    db.append_message("open", "user", "the garden plan")
+    db = _store(tmp_path)
+    _new_session(db, "prot", model="m")
+    _say(db, "prot", "the garden plan")
+    ps.store_mark_protected(db, "prot")
+    _new_session(db, "open", model="m")
+    _say(db, "open", "the garden plan")
     assert ps.current_session() is None or not ps.current_session().protected
-    read = json.loads(session_search(session_id="prot", db=db))
+    read = json.loads(session_search(session_id="prot", persistence=db))
     assert read.get("success") is False
-    found = json.loads(session_search(query="garden", db=db))
-    assert all(r.get("session_id") != "prot" for r in found.get("results", []))
+    found = json.loads(session_search(query="garden", persistence=db))
+    assert [r.get("session_id") for r in found.get("results", [])] == ["open"]
+    db.close()
 
 
 def test_resume_does_not_mark_the_target_session():

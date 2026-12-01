@@ -813,8 +813,8 @@ def _hide_protected(out: str, db: Any, requested_session_id: Any) -> str:
     (agent/protected_session.py) is never returned: it is dropped from listings and
     refused when read directly. ``db`` is the store the result came from."""
     try:
-        from agent.protected_session import is_protected
-        if is_protected() or db is None or not hasattr(db, "session_is_protected"):
+        from agent.protected_session import is_protected, store_is_protected, store_keeps_flag
+        if is_protected() or not store_keeps_flag(db):
             return out
         data = json.loads(out)
     except Exception:  # health: allow BLE001 -- an unparseable result carries no session to hide and is returned as is
@@ -826,7 +826,7 @@ def _hide_protected(out: str, db: Any, requested_session_id: Any) -> str:
         if not isinstance(sid, str) or not sid:
             return False
         try:
-            return db.session_is_protected(sid.partition("/")[2] or sid) is True
+            return store_is_protected(db, sid.partition("/")[2] or sid) is True
         except Exception:  # health: allow BLE001 -- fail closed: an unreadable record hides the session
             return True  # cannot tell: fail closed
 

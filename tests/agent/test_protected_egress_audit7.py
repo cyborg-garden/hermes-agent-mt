@@ -24,21 +24,36 @@ class Agent:
         self.__dict__.update(kw)
 
 
+def _store(home):
+    """A storage interface handle on the store in ``home``."""
+    from persistence_assembly import open_persistence, profile_scope
+    return open_persistence(profile_scope(home=home), eager=True)
+
+
+def _new_session(store, session_id, source="cli", **fields):
+    from persistence.conversation.sessions import NewSession
+    store.sessions.create(NewSession(session_id=session_id, source=source, **fields))
+
+
+def _say(store, session_id, text):
+    from persistence.conversation.messages import NewMessage
+    store.messages.append(session_id, NewMessage(role="user", content=text))
+
+
 @pytest.fixture
 def two_profiles(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     from hermes_cli import profiles
-    from hermes_state import SessionDB
     other_dir = profiles.get_profile_dir("other")
     other_dir.mkdir(parents=True)
-    other = SessionDB(db_path=other_dir / "state.db")
-    other.create_session("sess-protected-other", "signal")
-    other.append_message("sess-protected-other", "user", f"transcript {SECRET}")
-    other.mark_session_protected("sess-protected-other")
-    current = SessionDB(db_path=home / "state.db")
-    current.create_session("sess-current", "cli")
+    other = _store(other_dir)
+    _new_session(other, "sess-protected-other", "signal")
+    _say(other, "sess-protected-other", f"transcript {SECRET}")
+    ps.store_mark_protected(other, "sess-protected-other")
+    current = _store(home)
+    _new_session(current, "sess-current")
     yield current, other
     other.close()
     current.close()
@@ -48,8 +63,10 @@ def two_profiles(tmp_path, monkeypatch):
 def test_C1_cross_profile_read_of_a_protected_session_is_refused(two_profiles, sid):
     from tools.session_search_tool import session_search
     current, _ = two_profiles
-    out = session_search(session_id=sid, db=current, current_session_id="sess-current")
+    out = session_search(session_id=sid, persistence=current, current_session_id="sess-current")
     assert SECRET not in out
+    if "/" in sid:  # the cross-profile link reaches the other store, which refuses it
+        assert "protected text" in out
 
 
 def test_C2_cronjob_is_refused():
