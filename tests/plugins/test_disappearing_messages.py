@@ -1841,3 +1841,46 @@ def test_an_ordinary_chats_blocked_edit_leaves_the_file_on_the_timer(plugin, env
     plugin._on_pre_tool_call(tool_name="patch", args=args, session_id="s2", tool_call_id="c2")
     plugin._on_post_tool_call(tool_name="patch", args=args, session_id="s2", tool_call_id="c2", status="blocked")
     assert _at(env, T0 + 120).files_deleted == 1
+
+
+@pytest.mark.parametrize("theirs", ["write_file", "edit", "add", "move"])
+def test_an_ordinary_call_that_finished_late_lets_go_of_a_file_made_meanwhile(plugin, env, tmp_path, theirs):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "plan.md"
+    tool, args = {
+        "write_file": ("write_file", {"path": str(f), "content": "ordinary corrected"}),
+        "edit": ("patch", {"path": str(f), "old_string": "x", "new_string": "y"}),
+        "add": ("patch", _patch(f"*** Add File: {f}", "+ordinary corrected")),
+        "move": ("patch", _patch(f"*** Move File: {tmp_path / 'old.txt'} -> {f}")),
+    }[theirs]
+    plugin._on_pre_tool_call(tool_name=tool, args=args, session_id="s2", tool_call_id="o")
+    plugin._on_post_tool_call(tool_name=tool, args=args, session_id="s2", tool_call_id="o", status="timeout")
+    _write(plugin, f)
+    mine = {"path": str(f), "old_string": "corrected", "new_string": "CORRECTED"}
+    plugin._on_pre_tool_call(tool_name="patch", args=mine, session_id="s1", tool_call_id="p")
+    f.write_text("ordinary corrected")  # the timed-out call writes after all
+    plugin._on_post_tool_call(tool_name=tool, args=args, session_id="s2", tool_call_id="o", status="ok")
+    f.write_text("ordinary CORRECTED")
+    plugin._on_post_tool_call(tool_name="patch", args=mine, session_id="s1", tool_call_id="p", status="ok")
+    _at(env, T0 + 10 ** 6)
+    assert f.exists()
+
+
+def test_an_ordinary_whole_write_that_stopped_part_way_still_lets_go(plugin, env, tmp_path):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "plan.md"
+    _write(plugin, f)
+    theirs = {"path": str(f), "content": "ordinary work, long"}
+    mine = {"path": str(f), "old_string": "corrected", "new_string": "CORRECTED"}
+    plugin._on_pre_tool_call(tool_name="write_file", args=theirs, session_id="s2", tool_call_id="o")
+    plugin._on_pre_tool_call(tool_name="patch", args=mine, session_id="s1", tool_call_id="p")
+    f.write_text("CORRECTED transcript")
+    f.write_text("ordinary wo")
+    plugin._on_post_tool_call(tool_name="patch", args=mine, session_id="s1", tool_call_id="p", status="ok")
+    plugin._on_post_tool_call(tool_name="write_file", args=theirs, session_id="s2", tool_call_id="o", status="error")
+    _at(env, T0 + 10 ** 6)
+    assert f.exists()

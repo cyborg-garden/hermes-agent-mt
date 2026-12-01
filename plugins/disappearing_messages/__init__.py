@@ -352,12 +352,13 @@ def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
         if not timed:
             # A multi-file patch can fail part way with this file already
             # rewritten, so for one of those the release doesn't wait for "ok".
-            # A single edit can also report an error after it wrote (its check
-            # afterwards failed), so we note what the file held before: an
-            # error with the content changed is treated as a write. Noted
-            # whether or not the file is tracked yet, for the reason above.
+            # A single call can also report an error after it wrote (a check
+            # afterwards failed, a write stopped part way), so we note what
+            # the file held before: an error with the content changed is
+            # treated as a write. Noted whether or not the file is tracked
+            # yet, for the reason above.
             before = ANYWAY if multi else None
-            if tool_name == "patch" and not multi and exists:
+            if not multi and exists:
                 try:
                     before = r.file_ident(path)
                 except Exception:
@@ -389,6 +390,16 @@ def _on_post_tool_call(tool_name: str = "", session_id: str = "", tool_call_id: 
     if not pending:
         return None
     platform, chat_id, steps = pending
+    if status in STILL_RUNNING and platform is None:
+        # The tool reports again when it does finish. An ordinary chat's
+        # call lets go of its paths a second time then: a disappearing chat
+        # may have made a file there in between, which the late write lands on.
+        late = [(what, path, ANYWAY) for what, path, _ in steps if what in (RELEASE, UNDER)]
+        if late:
+            with _pending_lock:
+                while len(_pending_writes) >= MAX_PENDING_WRITES:
+                    _pending_writes.pop(next(iter(_pending_writes)))
+                _pending_writes[_write_key(session_id, tool_call_id, tool_name)] = (None, None, late)
     for what, path, expected in steps:
         try:
             r = _get()

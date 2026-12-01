@@ -168,9 +168,9 @@ other chat keeps its text. Usage: `python3 scrub.py <copy.db> [<agent home>]`.
 - An ordinary chat's write releases a tracked file whose name differs from
   the written one only by letter case, on every filesystem. Where case
   matters those are two files, and the tracked one is kept.
-- If an ordinary chat's edit of a tracked file fails while the disappearing
-  chat rewrites the same file, the file is kept. So is a tracked file an
-  ordinary chat's edit timed out on or was cancelled on.
+- If an ordinary chat's write or edit of a tracked file fails while the
+  disappearing chat rewrites the same file, the file is kept. So is a
+  tracked file an ordinary chat's call timed out on or was cancelled on.
 - A tracked file whose content is changed by something other than
   `write_file` or `patch` (a shell command, another program) no longer holds
   what the bot wrote, so it is kept. The log says so when that happens.
