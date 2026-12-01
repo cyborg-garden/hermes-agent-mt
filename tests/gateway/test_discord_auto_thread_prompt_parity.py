@@ -3,7 +3,8 @@
 The first turn's source pointed at the new thread but took its topic from the parent text channel,
 while the thread's next message read the thread's own topic (none outside forums). ``Channel Topic``
 is part of the pinned session-context prompt, so turn 2 re-rendered it. Hermes's title rename
-between the turns is included, so both inputs that change on turn 2 are covered.
+between the turns is included, so both inputs that change on turn 2 are covered. The thread opens
+on the first turn's reply (#245) and, as ``message.create_thread`` does, takes the starter's id.
 """
 from __future__ import annotations
 
@@ -24,9 +25,10 @@ _BOT = SimpleNamespace(id=999)
 
 class _Thread:
     def __init__(self, parent: SimpleNamespace) -> None:
-        self.id, self.name, self.parent, self.parent_id = 800, "what-broke", parent, parent.id
+        self.id, self.name, self.parent, self.parent_id = 100, "what broke?", parent, parent.id
         self.guild = parent.guild
         self.archived = False
+        self.send = AsyncMock(return_value=SimpleNamespace(id=900))
 
     async def edit(self, *, name: str, reason: str | None = None) -> None:
         self.name = name
@@ -67,10 +69,11 @@ async def test_auto_thread_first_turn_pins_the_threads_topic(monkeypatch: pytest
     for channel, message_id, mention in ((parent, 100, True), (thread, 101, False)):
         assert await adapter._handle_message(_message(channel, message_id, mention=mention))
         source = adapter.handle_message.await_args.args[0].source
-        assert source.chat_id == "800"
+        assert source.chat_id == "100"
         prompts.append(runner._pinned_session_context_prompt(build_session_context(source, config), False, "k"))
         if message_id == 100:
-            assert await adapter.rename_thread("800", "Database outage", only_if_current_name="what-broke")
-            await adapter._on_platform_raw_thread_update(SimpleNamespace(thread_id=800, data={"name": "Database outage"}))
+            assert (await adapter.send(source.chat_id, "Looking into it.")).success  # opens the thread
+            assert await adapter.rename_thread("100", "Database outage", only_if_current_name="what broke?")
+            await adapter._on_platform_raw_thread_update(SimpleNamespace(thread_id=100, data={"name": "Database outage"}))
     adapter._auto_create_thread.assert_awaited_once()
     assert prompts[0] == prompts[1]

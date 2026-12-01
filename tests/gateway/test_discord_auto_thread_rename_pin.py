@@ -1,7 +1,8 @@
 """Hermes's own auto-thread title rename keeps the pinned session-context prompt.
 
 ``chat_name`` keys the pinned prompt, and the title lane renames a new auto-thread between turns 1
-and 2. Any other rename still re-renders, including a later restore of Hermes's title.
+and 2. Any other rename still re-renders, including a later restore of Hermes's title. The thread
+opens on the first turn's reply (#245) and takes the starter message's id.
 """
 from __future__ import annotations
 
@@ -25,8 +26,9 @@ OPENING, TITLE = "what broke?", "Database outage"
 
 class _Thread:
     def __init__(self, parent: SimpleNamespace) -> None:
-        self.id, self.name, self.parent, self.parent_id = 800, OPENING, parent, parent.id
+        self.id, self.name, self.parent, self.parent_id = 100, OPENING, parent, parent.id
         self.guild, self.owner_id, self.archived = parent.guild, 42, False
+        self.send = AsyncMock(return_value=SimpleNamespace(id=900))
 
     async def edit(self, *, name: str, reason: str | None = None) -> None:
         self.name = name
@@ -59,13 +61,15 @@ def conversation(monkeypatch: pytest.MonkeyPatch) -> Conversation:
             created_at=datetime.now(UTC), channel=channel,
             author=SimpleNamespace(id=42, display_name="Alice", name="alice")))
         source = adapter.handle_message.await_args.args[0].source
+        if channel is not thread:
+            assert (await adapter.send(source.chat_id, "On it.")).success  # the reply opens the thread
         return runner._pinned_session_context_prompt(build_session_context(source, config), False, "k")
 
     return adapter, parent, thread, turn
 
 
 async def _raw_rename(adapter: DiscordAdapter, name: str) -> None:
-    await adapter._on_platform_raw_thread_update(SimpleNamespace(thread_id=800, data={"name": name}))
+    await adapter._on_platform_raw_thread_update(SimpleNamespace(thread_id=100, data={"name": name}))
 
 
 @pytest.mark.asyncio
@@ -76,7 +80,7 @@ async def test_hermes_title_keeps_the_pin_and_a_moderator_rename_does_not(
     adapter, parent, thread, turn = conversation
     first = await turn(parent, 100)
     # The title lane's call, as gateway/run_topics.py makes it, and its own gateway event.
-    assert await adapter.rename_thread("800", TITLE, only_if_current_name=OPENING)
+    assert await adapter.rename_thread("100", TITLE, only_if_current_name=OPENING)
     await _raw_rename(adapter, TITLE)
     thread.name = OPENING  # a cache that has not caught up with the edit
     assert await turn(thread, 101) == first
@@ -101,7 +105,7 @@ async def test_a_moderator_round_trip_during_the_edit_retires_the_record(convers
         thread.name = name
 
     thread.edit = edit
-    assert await adapter.rename_thread("800", TITLE, only_if_current_name=OPENING)
+    assert await adapter.rename_thread("100", TITLE, only_if_current_name=OPENING)
     assert f"Hermes Server / #ops / {TITLE}" in await turn(thread, 101)
 
 
@@ -118,7 +122,7 @@ async def test_an_unfinished_edit_drops_its_record(conversation: Conversation, c
         raise RuntimeError("REST edit failed")
 
     thread.edit = edit
-    attempt = asyncio.create_task(adapter.rename_thread("800", TITLE, only_if_current_name=OPENING))
+    attempt = asyncio.create_task(adapter.rename_thread("100", TITLE, only_if_current_name=OPENING))
     await started.wait()
     if cancel:
         attempt.cancel()

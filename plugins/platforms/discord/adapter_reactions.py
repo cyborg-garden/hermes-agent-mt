@@ -70,14 +70,15 @@ class DiscordReactionsMixin:
         await asyncio.to_thread(self._record_discord_processing_start, event, emoji_ack=acked)
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
-        """Swap the in-progress reaction for final reaction and durable state."""
+        """Swap the in-progress reaction for final reaction and durable state. A turn that chose
+        silence (``NO_REPLY``) only clears 👀: a passing mention is not badged as a finished task."""
         await asyncio.to_thread(self._record_discord_processing_complete, event, outcome)
         if not self._reactions_enabled():
             return
         message = await self._reaction_target(event)
         if hasattr(message, "add_reaction"):
             await self._remove_reaction(message, "👀")
-            if outcome == ProcessingOutcome.SUCCESS:
+            if outcome == ProcessingOutcome.SUCCESS and not getattr(event, "_intentional_silence", False):
                 await self._add_reaction(message, "✅")
             elif outcome == ProcessingOutcome.FAILURE:
                 await self._add_reaction(message, "❌")
