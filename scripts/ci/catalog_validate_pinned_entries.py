@@ -19,7 +19,15 @@ Entries arrive in the environment, not on stdin, and every child runs with stdin
 ``hermes plugins validate`` executes plugin-declared install code that could otherwise read stdin
 and silently drain the remaining entry list. Run it with ``python3 -I``: cwd is the PR tree.
 
-Exit 0 = every entry passed, 1 = at least one failed (one ``::error file=<entry>::`` line each).
+Fork: on an upstream-sync pull request (``IS_UPSTREAM_SYNC=true`` with ``SYNC_UPSTREAM_COMMIT`` naming
+the synced upstream commit, both set by the workflow from the ``upstream-sync-auto`` label), an entry
+whose source no longer resolves is tolerated when the entry file is byte-identical to upstream's at that
+commit: upstream admitted it at its own review and its third-party repo has since moved. Only the
+"does not clone / pin is not a reachable commit" refusals qualify; every other gate still fails the
+entry, an entry the fork added or edited is never tolerated, and each tolerated entry is listed.
+
+Exit 0 = every entry passed or was tolerated, 1 = at least one failed (one ``::error file=<entry>::``
+line each).
 """
 
 from __future__ import annotations
@@ -84,6 +92,10 @@ _PROVENANCE = "https://slsa.dev/provenance/v1"
 
 class EntryRejected(Exception):
     """The entry fails the gate; the message is the ``::error`` text."""
+
+
+class PinUnresolved(EntryRejected):
+    """The entry's repo does not clone, or its pin is not a reachable commit there."""
 
 
 def _run(argv: list[str], timeout: int | None = None, **kwargs) -> subprocess.CompletedProcess:
@@ -152,16 +164,16 @@ def escaping_symlink(clone_dir: str) -> str | None:
 def _checkout_pin(repo: str, sha: str, clone_dir: str) -> None:
     # Full clone (no --depth 1): the pinned sha may not be the branch tip.
     if _run(["git", "clone", repo, clone_dir], timeout=_CLONE_SECONDS).returncode != 0:
-        raise EntryRejected(f"clone failed for {repo}")
+        raise PinUnresolved(f"clone failed for {repo}")
     # The pin must name a commit object -- a tag-object sha would peel to a commit the reviewer
     # never declared as the pin.
     kind = _run(["git", "-C", clone_dir, "cat-file", "-t", sha],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     if _substituted(kind.stdout) != "commit":
-        raise EntryRejected(f"pinned sha {sha} is not a commit object in {repo}")
+        raise PinUnresolved(f"pinned sha {sha} is not a commit object in {repo}")
     # SUPPLY-CHAIN GATE: the pinned sha must be reachable in the repo.
     if _run(["git", "-C", clone_dir, "checkout", "--detach", sha]).returncode != 0:
-        raise EntryRejected(f"pinned sha {sha} is not reachable in {repo}")
+        raise PinUnresolved(f"pinned sha {sha} is not reachable in {repo}")
 
 
 def _check_confinement(clone_dir: str, plugin_dir: str, subdir: str) -> None:
@@ -273,23 +285,61 @@ def validate_entry(entry: str, workroot: str) -> None:
     _check_payloads(plugin_dir)
 
 
+_COMMIT_ID = re.compile(r"[0-9a-f]{40}")
+
+
+def synced_upstream_commit() -> str:
+    """The upstream commit an upstream-sync pull request merges, or "" when this is not one."""
+    commit = os.environ.get("SYNC_UPSTREAM_COMMIT", "")
+    if os.environ.get("IS_UPSTREAM_SYNC") != "true" or not _COMMIT_ID.fullmatch(commit):
+        return ""
+    return commit
+
+
+def identical_to_upstream(entry: str, commit: str) -> bool:
+    """Whether the entry file's bytes are exactly upstream's at ``commit``. A symlink, a file upstream
+    does not have there, or one the fork edited by a single byte is not."""
+    if not commit or os.path.islink(entry) or not os.path.isfile(entry):
+        return False
+    blob = _run(["git", "cat-file", "blob", f"{commit}:{entry}"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        return blob.returncode == 0 and blob.stdout == Path(entry).read_bytes()
+    except OSError:
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     argparse.ArgumentParser(description="Validate changed catalog entries at their pins.").parse_args(argv)
     # Line-buffered so log lines interleave with the children's output in order.
     sys.stdout.reconfigure(line_buffering=True, errors="surrogateescape")  # type: ignore[attr-defined]
     failed = False
+    tolerated: list[str] = []
+    upstream = synced_upstream_commit()
     workroot = os.path.realpath(tempfile.mkdtemp(prefix="tmp."))
     for entry in filter(None, os.environ["CHANGED_FILES"].split("\n")):
         print(f"::group::validate {entry}")
         try:
             validate_entry(entry, workroot)
             print(f"✅ PASS: {entry}")
+        except PinUnresolved as unresolved:
+            if identical_to_upstream(entry, upstream):
+                print(f"::warning file={entry}::tolerated, unchanged from upstream {upstream}: {unresolved}")
+                tolerated.append(entry)
+            else:
+                print(f"::error file={entry}::{unresolved}")
+                failed = True
         except EntryRejected as rejected:
             print(f"::error file={entry}::{rejected}")
             failed = True
         print("::endgroup::")
     shutil.rmtree(workroot)
 
+    if tolerated:
+        print(f"⚠ TOLERATED: {len(tolerated)} entry(ies) unchanged from upstream {upstream} whose source no "
+              "longer resolves; they were not validated at their pins:")
+        for entry in tolerated:
+            print(f"  - {entry}")
     if failed:
         print("❌ FAIL: one or more catalog entries failed pinned-source validation")
         return 1

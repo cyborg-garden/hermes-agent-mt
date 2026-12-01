@@ -85,4 +85,17 @@ jobs:
           # GitHub and needs a token. Read-only default token; the step runs
           # pinned-repo code, so nothing broader is exposed here.
           GH_TOKEN: ${{ github.token }}
-        run: python3 -I "$GITHUB_WORKSPACE/scripts/ci/catalog_validate_pinned_entries.py"
+          # Fork: on an upstream-sync PR (labeled upstream-sync-auto) an entry whose third-party
+          # source no longer resolves is tolerated only when its file is byte-identical to
+          # upstream's at the synced release; the validator lists each one. The release is fetched
+          # from the upstream repository itself, as lint.yml does for the code-health ratchet.
+          # Entries the fork added or edited are validated in full.
+          IS_UPSTREAM_SYNC: ${{ contains(github.event.pull_request.labels.*.name, 'upstream-sync-auto') }}
+          SYNC_TITLE: ${{ contains(github.event.pull_request.labels.*.name, 'upstream-sync-auto') && github.event.pull_request.title || '' }}
+        run: |
+          if [[ "$SYNC_TITLE" =~ upstream\ (v[0-9]+\.[0-9]+\.[0-9]+) ]]; then
+            git fetch --no-tags --depth 1 https://github.com/NousResearch/hermes-agent "refs/tags/${BASH_REMATCH[1]}"
+            SYNC_UPSTREAM_COMMIT="$(git rev-parse 'FETCH_HEAD^{commit}')"
+            export SYNC_UPSTREAM_COMMIT
+          fi
+          python3 -I "$GITHUB_WORKSPACE/scripts/ci/catalog_validate_pinned_entries.py"
