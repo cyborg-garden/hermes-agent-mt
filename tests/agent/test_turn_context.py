@@ -663,7 +663,7 @@ def test_pre_llm_call_receives_sender_id_alt(monkeypatch):
     monkeypatch.setattr("hermes_cli.plugins.invoke_hook", _fake_invoke_hook)
 
     agent = _FakeAgent()
-    agent._user_id = "+15550001234"
+    agent._user_id = "+10000000000"
     agent._user_id_alt = "U-ACI-TEST"
 
     _build(agent)
@@ -675,7 +675,7 @@ def test_pre_llm_call_receives_sender_id_alt(monkeypatch):
         f"expected sender_id_alt='U-ACI-TEST', got {kwargs.get('sender_id_alt')!r}"
     )
     # Confirm sender_id is also present for completeness.
-    assert kwargs.get("sender_id") == "+15550001234"
+    assert kwargs.get("sender_id") == "+10000000000"
 
 
 def test_ensure_db_session_runs_after_system_prompt_restore():

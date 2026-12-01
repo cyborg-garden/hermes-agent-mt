@@ -1306,7 +1306,7 @@ class TestSignalGroupV2Routing:
     def _base_envelope(self, data_message: dict) -> dict:
         return {
             "envelope": {
-                "sourceNumber": "+15559998888",
+                "sourceNumber": "+10000000001",
                 "sourceUuid": "uuid-sender",
                 "sourceName": "Alice",
                 "timestamp": 1700000000000,
@@ -1395,7 +1395,7 @@ class TestSignalGroupV2Routing:
 
         assert len(captured) == 1
         assert captured[0].source.chat_type == "dm"
-        assert captured[0].source.chat_id == "+15559998888"
+        assert captured[0].source.chat_id == "+10000000001"
 
     @pytest.mark.asyncio
     async def test_group_v2_respects_allowlist(self, monkeypatch):
@@ -1539,14 +1539,14 @@ class TestReactionAllowlistUuidMatch:
 
     def test_resolved_uuid_set_enables_reaction(self, monkeypatch):
         adapter = _make_signal_adapter(monkeypatch)
-        adapter.dm_allow_from = {"+15551112222"}
+        adapter.dm_allow_from = {"+10000000000"}
         adapter.dm_allow_from_uuids = {"uuid-resolved"}
         ev = self._event("+15550001111", user_id_alt="uuid-resolved")
         assert adapter._reactions_enabled(ev) is True
 
     def test_unlisted_sender_denied(self, monkeypatch):
         adapter = _make_signal_adapter(monkeypatch)
-        adapter.dm_allow_from = {"+15551112222"}
+        adapter.dm_allow_from = {"+10000000000"}
         ev = self._event("+15550001111", user_id_alt="uuid-unlisted")
         assert adapter._reactions_enabled(ev) is False
 

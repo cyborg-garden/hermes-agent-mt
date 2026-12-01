@@ -175,9 +175,9 @@ def test_a_hashed_email_passes_the_contributor_check_without_being_published(rep
     # Fork-only allowance: the tree holds sha256(casefolded email), never the address.
     import hashlib
 
-    digest = hashlib.sha256(b"private@z.org").hexdigest()
+    digest = hashlib.sha256(b"private@example.org").hexdigest()
     commit(repo, {f"contributors/email-hashes/{digest}": "carol\n"})
-    commit(repo, {"h": "1"}, author=("Carol", "Private@Z.org"))
+    commit(repo, {"h": "1"}, author=("Carol", "Private@Example.org"))
     assert step.run(repo, "check_contributor_emails.py").returncode == 0
     assert step.artifact("contributor-check") == []
 

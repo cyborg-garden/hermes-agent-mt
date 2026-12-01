@@ -1494,10 +1494,10 @@ class TestSignalGroupSessionKey:
         confirm the fix doesn't touch them."""
         source = SessionSource(
             platform=Platform.SIGNAL,
-            chat_id="+13046886277",
+            chat_id="+10000000000",
             chat_type="dm",
         )
-        assert build_session_key(source) == "agent:main:signal:dm:+13046886277"
+        assert build_session_key(source) == "agent:main:signal:dm:+10000000000"
 
 
 class TestSessionKeyPathSafety:
@@ -1510,7 +1510,7 @@ class TestSessionKeyPathSafety:
 
     def _base_data(self, **overrides):
         data = {
-            "session_key": "agent:main:signal:dm:+13046886277",
+            "session_key": "agent:main:signal:dm:+10000000000",
             "session_id": "20260718_000000_deadbeef",
             "created_at": "2026-01-01T00:00:00",
             "updated_at": "2026-01-01T00:00:00",
