@@ -542,16 +542,6 @@ class Retention:
             logger.info("disappearing: a written file was replaced by something else; no longer tracking it")
         return len(stale) < len(rows)
 
-    def has_written_row(self, path: str) -> bool:
-        """Is there a row for a written file at ``path``? Reads only; drops nothing."""
-        conn = self._ledger()
-        try:
-            return conn.execute(
-                "SELECT 1 FROM files WHERE path=? AND ident IS NOT NULL LIMIT 1", (str(path),)
-            ).fetchone() is not None
-        finally:
-            conn.close()
-
     def forget_under(self, paths: Iterable[str]) -> int:
         """Stop tracking every written file at or under any of these paths.
 

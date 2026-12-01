@@ -199,6 +199,9 @@ def _on_pre_gateway_dispatch(event: Any = None, gateway: Any = None, session_sto
 # What a file-tool call may do to one path.
 NEW, TOUCH, RELEASE, UNDER = "new", "touch", "release", "under"
 ANYWAY = "anyway"  # in a RELEASE step's third slot: release whatever the tool reports
+# Reported when the harness stopped waiting for a call. The tool may still
+# write after this, so an ordinary chat's call lets go of the file now.
+STILL_RUNNING = frozenset({"timeout", "cancelled"})
 # (what, path, ident of what the call writes there, when it writes the whole file)
 _Step = Tuple[str, str, Optional[str]]
 
@@ -350,15 +353,15 @@ def _note_file_write(tool_name: str, args: Dict[str, Any], session_id: str,
             # A multi-file patch can fail part way with this file already
             # rewritten, so for one of those the release doesn't wait for "ok".
             # A single edit can also report an error after it wrote (its check
-            # afterwards failed), so for a file we track we note what it held
-            # before: an error with the content changed is still a write.
+            # afterwards failed), so we note what the file held before: an
+            # error with the content changed is treated as a write. Noted
+            # whether or not the file is tracked yet, for the reason above.
             before = ANYWAY if multi else None
             if tool_name == "patch" and not multi and exists:
                 try:
-                    if r.has_written_row(path):
-                        before = r.file_ident(path)
+                    before = r.file_ident(path)
                 except Exception:
-                    logger.warning("disappearing: could not read the ledger for a file write", exc_info=True)
+                    before = None  # unreadable: an error then leaves the file on the timer
             steps.append((RELEASE, path, before))
         # Decided without the ledger, so a busy ledger can't leave a new file untracked.
         if not exists and timed and expected is not None:
@@ -393,7 +396,7 @@ def _on_post_tool_call(tool_name: str = "", session_id: str = "", tool_call_id: 
                 r.forget_under([path])
                 continue
             if what == RELEASE:
-                if status == "ok" or expected == ANYWAY:
+                if status == "ok" or expected == ANYWAY or status in STILL_RUNNING:
                     r.forget_file(path, written_only=True)
                 elif expected is not None and r.file_ident(path) != expected:
                     # Reported an error, but the file isn't what it was: it wrote.

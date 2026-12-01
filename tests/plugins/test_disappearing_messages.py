@@ -1379,7 +1379,7 @@ def test_real_ordinary_chat_writing_an_identical_file_keeps_it(real, plugin, env
     assert f.exists()
 
 
-@pytest.mark.parametrize("status", ["error", "blocked", "cancelled", "timeout", None])
+@pytest.mark.parametrize("status", ["error", "blocked", None])  # timeout/cancelled: the tool may still write
 def test_an_ordinary_chats_write_that_did_not_happen_leaves_the_timer_on(plugin, env, tmp_path, status):
     _session(env, "s1")
     _session(env, "s2", chat_id=OTHER)
@@ -1789,3 +1789,55 @@ def test_letting_go_by_spelling_leaves_an_attachment_alone(env, tmp_path):
     env.r.forget_file(str(f), written_only=True)
     _at(env, T0 + 10 ** 6)
     assert not f.exists()
+
+
+def test_an_ordinary_edit_that_began_before_the_file_was_recorded_still_lets_go(plugin, env, tmp_path):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "plan.md"
+    first = {"path": str(f), "content": "corrected transcript"}
+    mine = {"path": str(f), "old_string": "corrected", "new_string": "CORRECTED"}
+    theirs = {"path": str(f), "old_string": "transcript", "new_string": "plan"}
+    plugin._on_pre_tool_call(tool_name="write_file", args=first, session_id="s1", tool_call_id="w")
+    f.write_text(first["content"])
+    plugin._on_pre_tool_call(tool_name="patch", args=theirs, session_id="s2", tool_call_id="p2")
+    plugin._on_post_tool_call(tool_name="write_file", args=first, session_id="s1", tool_call_id="w", status="ok")
+    plugin._on_pre_tool_call(tool_name="patch", args=mine, session_id="s1", tool_call_id="p1")
+    f.write_text("corrected plan")
+    f.write_text("CORRECTED plan")
+    plugin._on_post_tool_call(tool_name="patch", args=mine, session_id="s1", tool_call_id="p1", status="ok")
+    plugin._on_post_tool_call(tool_name="patch", args=theirs, session_id="s2", tool_call_id="p2", status="error")
+    _at(env, T0 + 10 ** 6)
+    assert f.exists()
+
+
+@pytest.mark.parametrize("status", ["timeout", "cancelled"])
+def test_an_ordinary_edit_the_harness_stopped_waiting_for_lets_go(plugin, env, tmp_path, status):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "plan.md"
+    _write(plugin, f)
+    mine = {"path": str(f), "old_string": "corrected", "new_string": "CORRECTED"}
+    theirs = {"path": str(f), "old_string": "transcript", "new_string": "plan"}
+    plugin._on_pre_tool_call(tool_name="patch", args=theirs, session_id="s2", tool_call_id="p2")
+    plugin._on_post_tool_call(tool_name="patch", args=theirs, session_id="s2", tool_call_id="p2", status=status)
+    plugin._on_pre_tool_call(tool_name="patch", args=mine, session_id="s1", tool_call_id="p1")
+    f.write_text("corrected plan")  # the ordinary chat's write lands late
+    f.write_text("CORRECTED plan")
+    plugin._on_post_tool_call(tool_name="patch", args=mine, session_id="s1", tool_call_id="p1", status="ok")
+    _at(env, T0 + 10 ** 6)
+    assert f.exists()
+
+
+def test_an_ordinary_chats_blocked_edit_leaves_the_file_on_the_timer(plugin, env, tmp_path):
+    _session(env, "s1")
+    _session(env, "s2", chat_id=OTHER)
+    plugin._on_pre_gateway_dispatch(event=_event(ttl=120))
+    f = tmp_path / "notes.md"
+    _write(plugin, f)
+    args = {"path": str(f), "old_string": "corrected", "new_string": "b"}
+    plugin._on_pre_tool_call(tool_name="patch", args=args, session_id="s2", tool_call_id="c2")
+    plugin._on_post_tool_call(tool_name="patch", args=args, session_id="s2", tool_call_id="c2", status="blocked")
+    assert _at(env, T0 + 120).files_deleted == 1
