@@ -701,6 +701,10 @@ class GatewayTurnPersistenceMixin:
         if _intentional_silence:
             logger.info("Suppressing intentional silence marker for session %s", session_entry.session_id)
             response = ""
+            # The adapter's completion hook reads it: a silent turn clears its in-progress
+            # reaction without the "replied" one (Discord 👀 without ✅, #245).
+            with suppress(Exception):
+                event._intentional_silence = True
 
         adapter = self._delivery_adapter_for(source)
         # Auto voice reply (TTS audio before the text) unless streaming TTS already delivered audio.

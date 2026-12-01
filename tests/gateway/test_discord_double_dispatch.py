@@ -8,7 +8,8 @@ the "thread starter message".  That starter message carries
 does NOT catch it — resulting in two agent runs and two responses.
 
 Fix: after _auto_create_thread succeeds, pre-seed the dedup cache with
-``str(thread.id)`` so the duplicate starter-message event is dropped.
+``str(thread.id)`` so the duplicate starter-message event is dropped. The
+thread opens on the turn's first send (#245), so the pre-seed happens there.
 
 Two sub-scenarios are tested:
   1. Thread-starter as a duplicate MESSAGE_CREATE (the primary bug).
@@ -174,10 +175,13 @@ class TestThreadStarterDedup:
         async def fake_mark_async(tid):  # first yield point after thread creation
             assert str(tid) in adapter._dedup._seen, "dedup pre-seed must precede await mark_async"
         monkeypatch.setattr(adapter._threads, "mark_async", fake_mark_async)
+        fake_thread.send = AsyncMock(return_value=SimpleNamespace(id=1))
 
-        # 1) Original user message arrives → triggers thread creation + dispatch
-        user_msg = _make_message(msg_id=42, channel=channel, content="hello bot")
+        # 1) Original user message arrives → dispatch; its first reply opens the thread.
+        user_msg = _make_message(msg_id=thread_id, channel=channel, content="hello bot")
         await adapter._handle_message(user_msg)
+        source = adapter.handle_message.await_args.args[0].source
+        assert (await adapter.send(source.chat_id, "hi")).success
 
         # One dispatch for the user message
         assert adapter.handle_message.call_count == 1, (
@@ -208,9 +212,8 @@ class TestThreadStarterDedup:
     async def test_no_dedup_seed_when_thread_creation_fails(self, adapter, monkeypatch):
         """When _auto_create_thread returns None, no pre-seeding occurs.
 
-        Auto-thread failure is now fail-closed (#20243): the agent is NOT
-        invoked and the user gets a visible notice instead of a silent inline
-        reply. This test's contract is specifically about dedup pre-seeding —
+        Auto-thread failure is fail-closed (#20243): the reply is not posted
+        inline and the user gets a visible notice instead. This test's contract is specifically about dedup pre-seeding —
         the phantom thread id must not leak into the dedup cache when creation
         fails.
         """
@@ -230,10 +233,10 @@ class TestThreadStarterDedup:
 
         user_msg = _make_message(msg_id=42, channel=channel, content="hello")
         await adapter._handle_message(user_msg)
+        source = adapter.handle_message.await_args.args[0].source
 
-        # Fail-closed: the agent must NOT run when the required thread route
-        # could not be created (#20243).
-        adapter.handle_message.assert_not_awaited()
+        # Fail-closed at send time: the reply is not posted inline (#20243, #245).
+        assert not (await adapter.send(source.chat_id, "reply")).success
 
         # The phantom thread id should NOT be in the dedup cache
         assert str(phantom_thread_id) not in adapter._dedup._seen, (
