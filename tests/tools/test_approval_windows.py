@@ -17,6 +17,21 @@ from tools import approval
 from tools.approval import detect_dangerous_command, detect_hardline_command
 
 
+def _best_of(scan, text: str, runs: int = 3) -> float:
+    """The fastest of ``runs`` scans of ``text``, in seconds: the run least disturbed by the host."""
+    best = float("inf")
+    for _ in range(runs):
+        start = time.perf_counter()
+        scan(text)
+        best = min(best, time.perf_counter() - start)
+    return best
+
+
+def _growth_ratio(scan, build, small: int, large: int) -> float:
+    """How many times longer ``scan`` takes on ``build(large)`` than on ``build(small)``."""
+    return _best_of(scan, build(large)) / max(_best_of(scan, build(small)), 1e-4)
+
+
 def _is_dangerous(cmd: str) -> bool:
     res = detect_dangerous_command(cmd)
     return bool(res[0]) if isinstance(res, tuple) else bool(res)
@@ -219,16 +234,18 @@ class TestPowerShellPositionalScriptAndAbbreviatedSwitches:
         assert not _is_dangerous(cmd), cmd
 
 
-    @pytest.mark.parametrize("command", [
-        'echo "' + "wmic shadowcopy " * 2000 + 'list"; echo ok',
-        'echo "' + "ssh -x " * 2000 + 'cat"; echo ok',
-        "; ssh -x" * 3000,
-        "\n ssh -x" * 3000,
+    @pytest.mark.parametrize("build, repeats", [
+        (lambda n: 'echo "' + "wmic shadowcopy " * n + 'list"; echo ok', 2000),
+        (lambda n: 'echo "' + "ssh -x " * n + 'cat"; echo ok', 2000),
+        (lambda n: "; ssh -x" * n, 3000),
+        (lambda n: "\n ssh -x" * n, 3000),
     ])
-    def test_repeated_launcher_words_scan_in_linear_time(self, command):
-        start = time.perf_counter()
-        assert not _is_dangerous(command)
-        assert time.perf_counter() - start < 2, command[:30]
+    def test_repeated_launcher_words_scan_in_linear_time(self, build, repeats):
+        assert not _is_dangerous(build(repeats))
+        # Four times the input may cost about four times the scan; a quadratic scan costs sixteen. The
+        # ratio is measured in this process, so it holds on a slow or busy host where a fixed number of
+        # seconds does not.
+        assert _growth_ratio(_is_dangerous, build, repeats // 4, repeats) < 8, build(2)
 
 
 class TestDriveLetterRoots:
