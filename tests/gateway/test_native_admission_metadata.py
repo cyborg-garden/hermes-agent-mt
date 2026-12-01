@@ -126,4 +126,6 @@ async def test_native_codec_closed_metadata_contract_and_reply_expected(tmp_path
             if (isinstance(node, ast.Call) and getattr(node.func, 'id', getattr(node.func, 'attr', '')) == 'MessageEvent'
                     and any(k.arg == 'metadata' for k in node.keywords)):
                 producers.add(path.relative_to(REPO).as_posix())
-    assert producers == {'plugins/platforms/whatsapp/adapter.py'}, producers
+    # Signal is a deliberate second producer: it attaches the disappearing-message timer
+    # (expires_in_seconds, timestamp_ms) and attachment_ids under ``signal``, and nothing else.
+    assert producers == {'plugins/platforms/whatsapp/adapter.py', 'plugins/platforms/signal/adapter.py'}, producers

@@ -656,6 +656,7 @@ class SignalAdapter(BasePlatformAdapter):
             source=source, text=text or "", message_type=msg_type, media_urls=media_urls,
             media_types=media_types, timestamp=timestamp,
             raw_message={"sender": sender, "timestamp_ms": ts_ms, "quote": quote_data if quote_data else None},
+            metadata={"signal": _retention_meta(data_message, ts_ms)},  # for retention plugins
             reply_to_message_id=reply_to_id, reply_to_text=quote_data.get("text"),
             observe_only=observe_only,
             reply_to_author_id=reply_to_author,
@@ -663,7 +664,6 @@ class SignalAdapter(BasePlatformAdapter):
             reply_to_is_own_message=self._quote_references_own_message(reply_to_id, reply_to_author),
             channel_prompt=self._group_observe_channel_prompt() if is_group else None,
         )
-        event.metadata["signal"] = _retention_meta(data_message, ts_ms)  # for retention plugins
         logger.debug("Signal: message from %s in %s (%d chars)", redact_phone(sender), chat_id[:20], len(text or ""))
         if not is_group:
             await self._maybe_reresolve_allowlist(sender, sender_uuid)
