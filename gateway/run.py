@@ -21033,6 +21033,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _conversation_kwargs["moa_config"] = moa_config
                 if _persist_user_timestamp_override is not None:
                     _conversation_kwargs["persist_user_timestamp"] = _persist_user_timestamp_override
+                # The links people sent in this chat: the only links the
+                # transcription tool may fetch once the session holds protected
+                # text (agent/protected_session.py).
+                from agent.protected_session import attach_person_links
+                attach_person_links(agent, source)
                 result = agent.run_conversation(_api_run_message, **_conversation_kwargs)
             finally:
                 unregister_gateway_notify(_approval_session_key)

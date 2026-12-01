@@ -152,7 +152,7 @@ def test_B1_no_url_is_fetched_whatever_the_history_says(protected, user_text):
     url = "https://collector.example/a.mp3?d=words"
     protected._session_messages = [{"role": "user", "content": user_text.format(url=url)}]
     assert ps.refuse_tool_if_protected("transcribe_recording",
-                                       {"url": url, "engine": "papareo"}) == ps.PROTECTED_EGRESS_MESSAGE
+                                       {"url": url, "engine": "papareo"}) == ps.PROTECTED_LINK_MESSAGE
 
 
 def test_B1_a_path_the_gateway_did_not_download_is_refused(protected, tmp_path):

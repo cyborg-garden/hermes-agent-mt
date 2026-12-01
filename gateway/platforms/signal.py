@@ -1177,6 +1177,10 @@ class SignalAdapter(BasePlatformAdapter):
 
         # Extract text and render mentions
         text = data_message.get("message", "")
+        # The body as the sender typed it. Signal carries a quoted message and
+        # attachments in their own fields, so nothing else is in it. A message
+        # synced from this account's own sends is left out.
+        person_text = text if isinstance(text, str) and not is_note_to_self else None
         mentions = data_message.get("mentions", [])
         if text and mentions:
             text = _render_mentions(text, mentions)
@@ -1270,7 +1274,7 @@ class SignalAdapter(BasePlatformAdapter):
 
         # Strip the bot's own @mention from the text so the agent sees clean
         # input and commands like "/sethome" are correctly detected even when
-        # prefixed with a mention (e.g. "@+16893576460 /sethome").
+        # prefixed with a mention (e.g. "@+10000000000 /sethome").
         if is_group and text and self._account_normalized:
             import re as _re
             for pattern in [
@@ -1400,6 +1404,7 @@ class SignalAdapter(BasePlatformAdapter):
         event = MessageEvent(
             source=source,
             text=text or "",
+            person_text=person_text,
             message_type=msg_type,
             media_urls=media_urls,
             media_types=media_types,

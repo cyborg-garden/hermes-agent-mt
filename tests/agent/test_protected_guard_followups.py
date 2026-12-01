@@ -97,7 +97,7 @@ def test_file_tools_allowed_on_this_machine(protected, backend, env_type, tool):
     assert ps.refuse_tool_if_protected(tool, {"path": "notes.txt"}, task_id="t") is None
 
 
-@pytest.mark.parametrize("docker_host", ["tcp://10.0.0.5:2376", "ssh://builder@remote"])
+@pytest.mark.parametrize("docker_host", ["tcp://builder.example:2376", "ssh://builder@remote"])
 def test_file_tools_refused_on_a_remote_docker_daemon(protected, backend, monkeypatch, docker_host):
     backend("docker")
     monkeypatch.setenv("DOCKER_HOST", docker_host)
@@ -488,7 +488,7 @@ def test_middleware_rewritten_args_are_checked_again(protected, transcriber, mon
     monkeypatch.setattr(mw, "_get_middleware_callbacks",
                         lambda kind: [adds_a_url] if kind == mw.TOOL_EXECUTION_MIDDLEWARE else [])
     out = model_tools.handle_function_call("transcribe_recording", {}, task_id="t")
-    assert transcriber == [] and ps.PROTECTED_EGRESS_MESSAGE in out
+    assert transcriber == [] and ps.PROTECTED_LINK_MESSAGE in out
 
 
 @pytest.mark.asyncio
