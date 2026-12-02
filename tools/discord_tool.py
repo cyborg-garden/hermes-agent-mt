@@ -984,6 +984,34 @@ def check_discord_tool_requirements() -> bool:
 # Handlers
 # ---------------------------------------------------------------------------
 
+# Reads of "the current channel". A mention's turn is keyed on its lazy auto-thread's id before
+# the thread exists (adapter_lazy_auto_thread), so these read the parent until it opens.
+_CHANNEL_READ_ACTIONS = frozenset({"fetch_messages", "list_pins", "channel_info"})
+
+
+def _live_discord_adapter() -> Any:
+    """The running gateway's Discord adapter, or None outside the gateway (cron, CLI)."""
+    from gateway.config import Platform
+    from gateway.run import _gateway_runner_ref
+    runner = _gateway_runner_ref()
+    return runner.adapters.get(Platform.DISCORD) if runner is not None else None
+
+
+def _pending_auto_thread_parent(channel_id: str) -> Optional[str]:
+    """Parent channel id when *channel_id* is the live adapter's not-yet-opened auto-thread, else None.
+
+    A dictionary lookup only: it never opens the thread, so a silent turn stays silent."""
+    try:
+        adapter = _live_discord_adapter()
+        lookup = getattr(adapter, "_unopened_auto_thread", None)
+        pending = lookup(channel_id) if callable(lookup) else None
+        parent_id = getattr(getattr(getattr(pending, "message", None), "channel", None), "id", None)
+    except Exception:
+        logger.debug("pending auto-thread lookup failed", exc_info=True)
+        return None
+    return str(parent_id) if parent_id is not None else None
+
+
 def _run_discord_action(
     action: str,
     valid_actions: Dict[str, Any],
@@ -1039,6 +1067,9 @@ def _run_discord_action(
         return json.dumps({
             "error": f"Missing required parameters for '{action}': {', '.join(missing)}",
         })
+
+    if action in _CHANNEL_READ_ACTIONS:
+        channel_id = _pending_auto_thread_parent(str(channel_id)) or channel_id
 
     try:
         return action_fn(
