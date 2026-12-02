@@ -228,6 +228,83 @@ def test_hard_stop_enabled_blocks_idempotent_no_progress_future_repeat():
     assert blocked.code == "idempotent_no_progress_block"
 
 
+def test_repeated_skill_view_with_same_result_warns_at_warn_threshold():
+    controller = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(no_progress_warn_after=2, no_progress_block_after=5)
+    )
+    args = {"name": "example-skill"}
+    result = '{"success": true, "name": "example-skill", "content": "skill body"}'
+
+    assert controller.before_call("skill_view", args).action == "allow"
+    first = controller.after_call("skill_view", args, result, failed=False)
+    assert first.action == "allow"
+
+    assert controller.before_call("skill_view", args).action == "allow"
+    second = controller.after_call("skill_view", args, result, failed=False)
+    assert second.action == "warn"
+    assert second.code == "idempotent_no_progress_warning"
+    assert second.count == 2
+    assert controller.halt_decision is None
+
+
+def test_hard_stop_enabled_blocks_repeated_skill_view_at_block_threshold():
+    controller = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(
+            hard_stop_enabled=True,
+            no_progress_warn_after=2,
+            no_progress_block_after=3,
+        )
+    )
+    args = {"name": "example-skill"}
+    result = '{"success": true, "name": "example-skill", "content": "skill body"}'
+
+    for _ in range(3):
+        assert controller.before_call("skill_view", args).action == "allow"
+        controller.after_call("skill_view", args, result, failed=False)
+
+    blocked = controller.before_call("skill_view", args)
+    assert blocked.action == "block"
+    assert blocked.code == "idempotent_no_progress_block"
+    assert blocked.count == 3
+
+
+def test_skill_view_with_different_args_or_result_is_not_a_repeat():
+    controller = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(
+            hard_stop_enabled=True,
+            no_progress_warn_after=2,
+            no_progress_block_after=2,
+        )
+    )
+
+    for index in range(4):
+        args = {"name": f"example-skill-{index}"}
+        assert controller.before_call("skill_view", args).action == "allow"
+        assert controller.after_call("skill_view", args, "same body", failed=False).action == "allow"
+
+    args = {"name": "example-skill", "file_path": "references/notes.md"}
+    for index in range(4):
+        assert controller.before_call("skill_view", args).action == "allow"
+        decision = controller.after_call("skill_view", args, f"body revision {index}", failed=False)
+        assert decision.action == "allow"
+
+    assert controller.halt_decision is None
+
+
+def test_repeated_skills_list_with_same_result_warns_at_warn_threshold():
+    controller = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(no_progress_warn_after=2, no_progress_block_after=5)
+    )
+    result = '{"success": true, "skills": []}'
+
+    assert controller.before_call("skills_list", {}).action == "allow"
+    assert controller.after_call("skills_list", {}, result, failed=False).action == "allow"
+    assert controller.before_call("skills_list", {}).action == "allow"
+    decision = controller.after_call("skills_list", {}, result, failed=False)
+    assert decision.action == "warn"
+    assert decision.code == "idempotent_no_progress_warning"
+
+
 def test_mutating_or_unknown_tools_are_not_blocked_for_repeated_identical_success_output_by_default():
     controller = ToolCallGuardrailController(
         ToolCallGuardrailConfig(no_progress_warn_after=2, no_progress_block_after=2)
