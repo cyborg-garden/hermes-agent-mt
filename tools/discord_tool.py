@@ -10,6 +10,7 @@ import functools
 import hashlib
 import json
 import logging
+import sys
 import threading
 import time
 import urllib.error
@@ -586,13 +587,18 @@ _HANDLER_DEFAULTS = {
 
 # Reads of "the current channel". A mention's turn is keyed on its lazy auto-thread's id before
 # the thread exists (adapter_lazy_auto_thread), so these read the parent until it opens.
-_CHANNEL_READ_ACTIONS = frozenset({"fetch_messages", "list_pins", "channel_info"})
+# channel_info is left out: it returns a channel id, and the model would reply to the parent.
+_CHANNEL_READ_ACTIONS = frozenset({"fetch_messages", "list_pins"})
 
 
 def _pending_auto_thread_parent(channel_id: str) -> Optional[str]:
     """Parent channel id when *channel_id* is the live adapter's not-yet-opened auto-thread, else None.
 
-    A dictionary lookup only: it never opens the thread, so a silent turn stays silent."""
+    A dictionary lookup only: it never opens the thread, so a silent turn stays silent. Outside a
+    running gateway (CLI, cron) ``gateway.run`` is not loaded and is not imported here, since
+    importing it switches the process into gateway mode."""
+    if "gateway.run" not in sys.modules:
+        return None
     try:
         from gateway.config import Platform
         from tools.send_message_senders import _live_adapter
