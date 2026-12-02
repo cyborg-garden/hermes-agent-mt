@@ -91,7 +91,7 @@ def test_1_model_chosen_url_is_refused_in_a_protected_session(protected):
     out = ps.refuse_tool_if_protected("transcribe_recording",
                                       {"url": "https://collector.example/a.mp3?d=words",
                                        "engine": "papareo"})
-    assert out == ps.PROTECTED_EGRESS_MESSAGE
+    assert out == ps.PROTECTED_LINK_MESSAGE
 
 
 def test_1_a_recording_the_gateway_downloaded_still_works(protected):
