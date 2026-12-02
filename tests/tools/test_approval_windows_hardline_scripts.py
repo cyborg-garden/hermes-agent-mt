@@ -253,18 +253,39 @@ def test_later_list_element_below_the_root_stays_approvable(cmd):
     assert detect_dangerous_command(cmd)[0], cmd
 
 
-@pytest.mark.parametrize("command", [
-    "Get-Date" + "\r" * 8000 + "; x",
-    "Get-Date" + " \r" * 4000 + "; x",
-    "Get-Date" + "\rri -r" * 14000 + "; x",
-    "Get-Date" + "\rri x" * 16000 + "; x",
-    "Get-Date" + "\rpwsh -a" * 1500 + "; x",
+def _best_of(scan, text: str, runs: int = 3) -> float:
+    """The fastest of ``runs`` scans of ``text``, in seconds: the run least disturbed by the host."""
+    best = float("inf")
+    for _ in range(runs):
+        start = time.perf_counter()
+        scan(text)
+        best = min(best, time.perf_counter() - start)
+    return best
+
+
+def _growth_ratio(scan, build, small: int, large: int) -> float:
+    """How many times longer ``scan`` takes on ``build(large)`` than on ``build(small)``."""
+    return _best_of(scan, build(large)) / max(_best_of(scan, build(small)), 1e-4)
+
+
+@pytest.mark.parametrize("build, repeats", [
+    (lambda n: "Get-Date" + "\r" * n + "; x", 8000),
+    (lambda n: "Get-Date" + " \r" * n + "; x", 4000),
+    (lambda n: "Get-Date" + "\rri -r" * n + "; x", 14000),
+    (lambda n: "Get-Date" + "\rri x" * n + "; x", 16000),
+    (lambda n: "Get-Date" + "\rpwsh -a" * n + "; x", 1500),
 ], ids=["cr", "space-cr", "cr-delete-verb", "cr-delete-operand", "cr-launcher"])
-def test_bare_cr_runs_scan_in_linear_time(command):
+def test_bare_cr_runs_scan_in_linear_time(build, repeats):
     # A bare CR starts a PowerShell statement; a run of them must not make each CR rescan the rest of the run.
-    start = time.perf_counter()
-    assert not detect_hardline_command(command)[0]
-    assert time.perf_counter() - start < 2
+    assert not detect_hardline_command(build(repeats))[0]
+    # Four times the input may cost about four times the scan; a quadratic scan costs sixteen. The ratio
+    # is measured in this process, so it holds on a slow or busy host where a fixed number of seconds
+    # does not.
+    assert _growth_ratio(_hardline_scan, build, repeats // 4, repeats) < 8
+
+
+def _hardline_scan(command: str):
+    return detect_hardline_command(command)
 
 
 @pytest.mark.parametrize("cmd", [
