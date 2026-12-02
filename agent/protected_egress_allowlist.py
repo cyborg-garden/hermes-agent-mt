@@ -46,9 +46,10 @@ ALLOWED_SCOPES = frozenset({
 # state or asks the person, and none persists text beyond the session or sends it
 # anywhere. Every other tool, including any added later, is refused, also the
 # agent-loop tools (memory, delegate_task) that bypass the registry.
-# transcribe_recording runs under its own restrictions (no URL, gateway-downloaded
-# recordings only, not from a child). tests/agent/test_protected_tool_allowlist.py
-# fails when this lists a tool that is not registered.
+# transcribe_recording runs under its own restrictions (a gateway-downloaded
+# recording or a link sent in the chat, not from a child).
+# tests/agent/test_protected_tool_allowlist.py fails when this lists a tool that
+# is not registered.
 PROTECTED_SESSION_TOOLS = frozenset({
     "read_file", "search_files", "read_document", "clarify", "todo", "skill_view",
     "skills_list", "session_search", "transcribe_recording",
@@ -84,8 +85,9 @@ BLOCKED_TOOLS = frozenset({
 BLOCKED_TOOL_PREFIXES = ("browser_", "mcp_")
 
 # Allowed tools that take a URL the model chooses and fetch it in a subprocess:
-# in a protected session only a URL the person sent may be fetched. Tool name ->
-# argument name. A local attachment path is unaffected.
+# in a protected session only a link sent in the chat may be fetched (the
+# gateway's record, agent/protected_session.py). Tool name -> argument name. A
+# local attachment path is unaffected.
 URL_ARGUMENT_TOOLS = {"transcribe_recording": "url"}
 
 # Tools whose results carry Papa Reo text with no footer in some modes (the
