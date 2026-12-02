@@ -188,6 +188,31 @@ async def test_rename_of_an_unopened_thread_waits_for_the_first_send(adapter):
 
 
 @pytest.mark.asyncio
+async def test_later_rename_reaches_a_seed_fallback_thread_with_its_own_id(adapter):
+    """The seed-message fallback opens a thread whose id differs from the turn's key."""
+    event, parent, _thread, created = await _ingest(adapter)
+    seed_thread = FakeThread(channel_id=4242, name="what broke?", parent=parent)
+    seed_thread.send = AsyncMock(return_value=SimpleNamespace(id=9002))
+    seed_thread.edits = []
+
+    async def edit(*, name, reason=None):
+        seed_thread.edits.append(name)
+        seed_thread.name = name
+
+    seed_thread.edit = edit
+
+    async def create_via_seed(_message):
+        created["thread"] = seed_thread
+        return adapter._stamp_auto_thread_name(seed_thread, seed_thread.name)
+
+    adapter._auto_create_thread = AsyncMock(side_effect=create_via_seed)
+    assert (await adapter.send(event.source.chat_id, "here is what broke")).success
+
+    assert await adapter.rename_thread(event.source.thread_id, "Database outage") is True
+    assert seed_thread.edits == ["Database outage"]
+
+
+@pytest.mark.asyncio
 async def test_silent_turn_never_opens_or_renames_the_thread(adapter):
     event, parent, thread, _created = await _ingest(adapter)
     guard = event.source.auto_thread_initial_name

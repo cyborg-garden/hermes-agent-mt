@@ -6044,12 +6044,17 @@ class DiscordAdapter(DiscordLazyAutoThreadMixin, BasePlatformAdapter):
         cleaned = re.sub(r"\s+", " ", str(name or "")).strip()
         if not cleaned:
             return False
-        # Discord thread names are budgeted in UTF-16 code units (emoji count
-        # double) — truncate with the UTF-16 helpers, not code-point slices.
         # An auto-thread not opened yet takes the rename when (if) the turn first sends; a silent
         # turn never renames anything.
         if self._defer_auto_thread_rename(thread_id, name, only_if_current_name):
             return False
+        # An opened auto-thread may carry a different id than the turn's key (seed-message
+        # fallback); rename the thread that actually exists.
+        opened = self._pending_auto_thread(thread_id)
+        if opened is not None and opened.thread is not None:
+            thread_id_int = int(opened.thread.id)
+        # Discord thread names are budgeted in UTF-16 code units (emoji count
+        # double) — truncate with the UTF-16 helpers, not code-point slices.
         from gateway.platforms.base import utf16_len, _prefix_within_utf16_limit
         if utf16_len(cleaned) > 80:
             cleaned = _prefix_within_utf16_limit(cleaned, 77).rstrip() + "..."
