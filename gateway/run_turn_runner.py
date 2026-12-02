@@ -1161,6 +1161,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 # marker that follows a written reply on that reply, before transform/persistence.
                 agent._silence_marker_needs_reply = not silence_allowed(
                     ctx.persist_user_display_kind, ctx.reply_expected)
+                # The links sent in this chat: the only links the transcription tool may fetch
+                # once the session holds protected text (agent/protected_session.py).
+                from agent.protected_session import attach_person_links
+                attach_person_links(agent, ctx.source)
                 try:
                     result = agent.run_conversation(api_message, **kwargs)
                 finally:
