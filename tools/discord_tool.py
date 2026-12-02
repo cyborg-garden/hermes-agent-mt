@@ -10,6 +10,7 @@ import functools
 import hashlib
 import json
 import logging
+import sys
 import threading
 import time
 import urllib.error
@@ -584,6 +585,33 @@ _HANDLER_DEFAULTS = {
     "name": "", "limit": 50, "before": "", "after": "", "auto_archive_duration": 1440}
 
 
+# Reads of "the current channel". A mention's turn is keyed on its lazy auto-thread's id before
+# the thread exists (adapter_lazy_auto_thread), so these read the parent until it opens.
+# channel_info is left out: it returns a channel id, and the model would reply to the parent.
+_CHANNEL_READ_ACTIONS = frozenset({"fetch_messages", "list_pins"})
+
+
+def _pending_auto_thread_parent(channel_id: str) -> Optional[str]:
+    """Parent channel id when *channel_id* is the live adapter's not-yet-opened auto-thread, else None.
+
+    A dictionary lookup only: it never opens the thread, so a silent turn stays silent. Outside a
+    running gateway (CLI, cron) ``gateway.run`` is not loaded and is not imported here, since
+    importing it switches the process into gateway mode."""
+    if "gateway.run" not in sys.modules:
+        return None
+    try:
+        from gateway.config import Platform
+        from tools.send_message_senders import _live_adapter
+        _, adapter = _live_adapter(Platform.DISCORD)
+        lookup = getattr(adapter, "_unopened_auto_thread", None)
+        pending = lookup(channel_id) if callable(lookup) else None
+        parent_id = getattr(getattr(getattr(pending, "message", None), "channel", None), "id", None)
+    except Exception:
+        logger.debug("pending auto-thread lookup failed", exc_info=True)
+        return None
+    return str(parent_id) if parent_id is not None else None
+
+
 def _run_discord_action(action: str, valid_actions: dict[str, Any], tool_label: str, **params: Any) -> str:
     """Shared handler logic for both discord tools (``params`` default per :data:`_HANDLER_DEFAULTS`)."""
     token = _get_bot_token()
@@ -603,6 +631,8 @@ def _run_discord_action(action: str, valid_actions: dict[str, Any], tool_label: 
     missing = [p for p in _REQUIRED_PARAMS.get(action, []) if not kwargs.get(p)]
     if missing:
         return tool_error(f"Missing required parameters for '{action}': {', '.join(missing)}")
+    if action in _CHANNEL_READ_ACTIONS:
+        kwargs["channel_id"] = _pending_auto_thread_parent(str(kwargs["channel_id"])) or kwargs["channel_id"]
     try:
         return action_fn(token=token, **kwargs)
     except DiscordAPIError as e:

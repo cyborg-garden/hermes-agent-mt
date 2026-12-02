@@ -716,3 +716,108 @@ class TestModelToolsIntegration:
         assert discord_admin_tool is not None, "discord_admin should be in the schema"
         actions = discord_admin_tool["function"]["parameters"]["properties"]["action"]["enum"]
         assert actions == ["list_guilds", "server_info"]
+
+
+# ---------------------------------------------------------------------------
+# Reads against a lazy auto-thread that has not opened yet (adapter_lazy_auto_thread)
+# ---------------------------------------------------------------------------
+
+class TestPendingAutoThreadReads:
+    """A mention's turn is keyed on the thread id before the thread exists, so a read of the
+    "current" channel must go to the parent until the first send opens it, and must never open
+    it (that would defeat a silent turn)."""
+
+    PARENT = "1600000000000000001"
+    THREAD = "1600000000000000002"
+
+    def _adapter(self, *, opened=False):
+        from types import SimpleNamespace
+        from plugins.platforms.discord.adapter_lazy_auto_thread import (
+            DiscordLazyAutoThreadMixin, _PendingAutoThread)
+
+        class _Adapter(DiscordLazyAutoThreadMixin):
+            pass
+
+        adapter = _Adapter()
+        starter = SimpleNamespace(id=int(self.THREAD), channel=SimpleNamespace(id=int(self.PARENT)))
+        pending = _PendingAutoThread(message=starter, initial_name="t")
+        if opened:
+            pending.thread = SimpleNamespace(id=int(self.THREAD))
+        adapter._pending_auto_threads()[self.THREAD] = pending
+        adapter._open_pending_auto_thread = MagicMock(side_effect=AssertionError("read opened thread"))
+        return adapter, pending
+
+    def _live(self, monkeypatch, adapter):
+        import sys
+        import types
+        monkeypatch.setitem(sys.modules, "gateway.run", types.ModuleType("gateway.run"))
+        monkeypatch.setattr(
+            "tools.send_message_senders._live_adapter", lambda platform, **_kw: (None, adapter))
+
+    @patch("tools.discord_tool._discord_request")
+    def test_fetch_messages_reads_parent_while_pending(self, mock_req, monkeypatch):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        adapter, pending = self._adapter()
+        self._live(monkeypatch, adapter)
+        mock_req.return_value = []
+        result = json.loads(discord_core(action="fetch_messages", channel_id=self.THREAD, limit=20))
+        assert "error" not in result
+        assert mock_req.call_args.args[1] == f"/channels/{self.PARENT}/messages"
+        assert pending.task is None and pending.thread is None
+        adapter._open_pending_auto_thread.assert_not_called()
+
+    @patch("tools.discord_tool._discord_request")
+    def test_list_pins_reads_parent_while_pending(self, mock_req, monkeypatch):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        adapter, pending = self._adapter()
+        self._live(monkeypatch, adapter)
+        mock_req.return_value = []
+        json.loads(discord_admin_handler(action="list_pins", channel_id=self.THREAD))
+        assert mock_req.call_args.args[1] == f"/channels/{self.PARENT}/pins"
+        assert pending.task is None
+
+    @patch("tools.discord_tool._discord_request")
+    def test_fetch_messages_reads_thread_once_open(self, mock_req, monkeypatch):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        adapter, _ = self._adapter(opened=True)
+        self._live(monkeypatch, adapter)
+        mock_req.return_value = []
+        discord_core(action="fetch_messages", channel_id=self.THREAD)
+        assert mock_req.call_args.args[1] == f"/channels/{self.THREAD}/messages"
+
+    @patch("tools.discord_tool._discord_request")
+    def test_no_live_adapter_leaves_channel_alone(self, mock_req, monkeypatch):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        self._live(monkeypatch, None)
+        mock_req.return_value = []
+        discord_core(action="fetch_messages", channel_id=self.THREAD)
+        assert mock_req.call_args.args[1] == f"/channels/{self.THREAD}/messages"
+
+    @patch("tools.discord_tool._discord_request")
+    def test_create_thread_is_not_redirected(self, mock_req, monkeypatch):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        adapter, _ = self._adapter()
+        self._live(monkeypatch, adapter)
+        mock_req.return_value = {"id": "800", "name": "n"}
+        discord_core(action="create_thread", channel_id=self.THREAD, name="n")
+        assert mock_req.call_args.args[1] == f"/channels/{self.THREAD}/threads"
+
+    @patch("tools.discord_tool._discord_request")
+    def test_channel_info_is_not_redirected(self, mock_req, monkeypatch):
+        """channel_info returns an id the model may reply to, so it must stay on the thread id."""
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        adapter, _ = self._adapter()
+        self._live(monkeypatch, adapter)
+        mock_req.return_value = {"id": self.THREAD, "name": "t", "type": 11}
+        discord_admin_handler(action="channel_info", channel_id=self.THREAD)
+        assert mock_req.call_args.args[1] == f"/channels/{self.THREAD}"
+
+    @patch("tools.discord_tool._discord_request")
+    def test_outside_gateway_does_not_import_gateway_run(self, mock_req, monkeypatch):
+        import sys
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        monkeypatch.delitem(sys.modules, "gateway.run", raising=False)
+        mock_req.return_value = []
+        discord_core(action="fetch_messages", channel_id=self.THREAD)
+        assert "gateway.run" not in sys.modules
+        assert mock_req.call_args.args[1] == f"/channels/{self.THREAD}/messages"
