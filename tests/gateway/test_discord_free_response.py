@@ -447,11 +447,13 @@ async def test_discord_auto_thread_enabled_by_default(adapter, monkeypatch):
 
     await adapter._handle_message(message)
 
-    adapter._auto_create_thread.assert_awaited_once()
+    # The thread opens on the turn's first send (#245); the turn is keyed on the id it will get.
+    adapter._auto_create_thread.assert_not_awaited()
     adapter.handle_message.assert_awaited_once()
     event = adapter.handle_message.await_args.args[0]
     assert event.source.chat_type == "thread"
-    assert event.source.thread_id == "999"
+    assert event.source.thread_id == str(message.id)
+    assert adapter._unopened_auto_thread(event.source.thread_id) is not None
 
 
 @pytest.mark.asyncio
@@ -616,6 +618,10 @@ async def test_discord_auto_thread_tracks_participation(adapter, monkeypatch):
 
     await adapter._handle_message(message)
 
+    # A silent turn joins nothing; the thread is tracked once the first send opens it (#245).
+    assert "555" not in adapter._threads
+    pending = adapter._pending_auto_thread(str(message.id))
+    assert await adapter._open_pending_auto_thread(pending) is fake_thread
     assert "555" in adapter._threads
 
 
@@ -1482,7 +1488,7 @@ async def test_discord_auto_thread_skips_backfill(adapter, monkeypatch):
     message = make_message(channel=parent, content="hello", mentions=[bot_user])
     await adapter._handle_message(message)
 
-    adapter._auto_create_thread.assert_awaited_once()
+    assert adapter.handle_message.await_args.args[0].source.chat_type == "thread"
     adapter._fetch_channel_context.assert_not_awaited()
 
 

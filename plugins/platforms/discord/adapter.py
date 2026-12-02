@@ -839,7 +839,10 @@ def _read_discord_prompt_timeout() -> int:
     return seconds
 
 
-class DiscordAdapter(BasePlatformAdapter):
+from plugins.platforms.discord.adapter_lazy_auto_thread import DiscordLazyAutoThreadMixin
+
+
+class DiscordAdapter(DiscordLazyAutoThreadMixin, BasePlatformAdapter):
     """
     Discord bot adapter.
 
@@ -852,6 +855,20 @@ class DiscordAdapter(BasePlatformAdapter):
     - Auto-threading for long conversations
     - Reaction-based feedback
     """
+
+    def _auto_thread_failed_notice(self) -> str:
+        """The parent-channel warning posted when an auto-thread cannot be opened (#20243)."""
+        return ("⚠️ Hermes could not create a Discord thread for "
+                "this message, so the request was not processed. Please retry.")
+
+    @staticmethod
+    def _stamp_auto_thread_name(thread: Any, thread_name: str) -> Any:
+        """Remember the placeholder name so the semantic rename can verify a human kept it."""
+        try:
+            thread._hermes_auto_thread_initial_name = thread_name
+        except Exception:
+            pass
+        return thread
 
     # Discord message limits
     MAX_MESSAGE_LENGTH = 2000
@@ -2172,13 +2189,14 @@ class DiscordAdapter(BasePlatformAdapter):
             await self._add_reaction(message, "👀")
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
-        """Swap the in-progress reaction for a final success/failure reaction."""
+        """Swap the in-progress reaction for a final success/failure reaction. A turn that chose
+        silence (``NO_REPLY``) only clears 👀: a passing mention is not badged as a finished task."""
         if not self._reactions_enabled():
             return
         message = event.raw_message
         if hasattr(message, "add_reaction"):
             await self._remove_reaction(message, "👀")
-            if outcome == ProcessingOutcome.SUCCESS:
+            if outcome == ProcessingOutcome.SUCCESS and not getattr(event, "_intentional_silence", False):
                 await self._add_reaction(message, "✅")
             elif outcome == ProcessingOutcome.FAILURE:
                 await self._add_reaction(message, "❌")
@@ -2210,16 +2228,12 @@ class DiscordAdapter(BasePlatformAdapter):
 
             if thread_id:
                 # Fetch the thread directly — threads are addressed by their own ID.
-                channel = self._client.get_channel(int(thread_id))
-                if not channel:
-                    channel = await self._client.fetch_channel(int(thread_id))
+                channel = await self._resolve_channel(thread_id)
                 if not channel:
                     return SendResult(success=False, error=f"Thread {thread_id} not found")
             else:
                 # Get the parent channel
-                channel = self._client.get_channel(int(chat_id))
-                if not channel:
-                    channel = await self._client.fetch_channel(int(chat_id))
+                channel = await self._resolve_channel(chat_id)
                 if not channel:
                     return SendResult(success=False, error=f"Channel {chat_id} not found")
 
@@ -2439,9 +2453,7 @@ class DiscordAdapter(BasePlatformAdapter):
         if not self._client:
             return SendResult(success=False, error="Not connected")
         try:
-            channel = self._client.get_channel(int(chat_id))
-            if not channel:
-                channel = await self._client.fetch_channel(int(chat_id))
+            channel = await self._resolve_channel(chat_id)
             msg = await channel.fetch_message(int(message_id))
             formatted = self.format_message(content)
 
@@ -2638,9 +2650,7 @@ class DiscordAdapter(BasePlatformAdapter):
         if not self._client:
             return SendResult(success=False, error="Not connected")
 
-        channel = self._client.get_channel(int(chat_id))
-        if not channel:
-            channel = await self._client.fetch_channel(int(chat_id))
+        channel = await self._resolve_channel(chat_id)
         if not channel:
             return SendResult(success=False, error=f"Channel {chat_id} not found")
 
@@ -2686,9 +2696,7 @@ class DiscordAdapter(BasePlatformAdapter):
             return
 
         try:
-            channel = self._client.get_channel(int(chat_id))
-            if not channel:
-                channel = await self._client.fetch_channel(int(chat_id))
+            channel = await self._resolve_channel(chat_id)
             if not channel:
                 logger.warning("[%s] Channel %s not found for multi-image send", self.name, chat_id)
                 return
@@ -2815,9 +2823,7 @@ class DiscordAdapter(BasePlatformAdapter):
         try:
             import io
 
-            channel = self._client.get_channel(int(chat_id))
-            if not channel:
-                channel = await self._client.fetch_channel(int(chat_id))
+            channel = await self._resolve_channel(chat_id)
             if not channel:
                 return SendResult(success=False, error=f"Channel {chat_id} not found")
 
@@ -3958,9 +3964,7 @@ class DiscordAdapter(BasePlatformAdapter):
         try:
             import aiohttp
 
-            channel = self._client.get_channel(int(chat_id))
-            if not channel:
-                channel = await self._client.fetch_channel(int(chat_id))
+            channel = await self._resolve_channel(chat_id)
             if not channel:
                 return SendResult(success=False, error=f"Channel {chat_id} not found")
 
@@ -4037,9 +4041,7 @@ class DiscordAdapter(BasePlatformAdapter):
         try:
             import aiohttp
 
-            channel = self._client.get_channel(int(chat_id))
-            if not channel:
-                channel = await self._client.fetch_channel(int(chat_id))
+            channel = await self._resolve_channel(chat_id)
             if not channel:
                 return SendResult(success=False, error=f"Channel {chat_id} not found")
 
@@ -4140,6 +4142,11 @@ class DiscordAdapter(BasePlatformAdapter):
         # Don't start a duplicate loop
         if chat_id in self._typing_tasks:
             return
+        # An auto-thread not opened yet has nowhere to type; the refresh loop retries once it opens.
+        pending = self._pending_auto_thread(chat_id)
+        if pending is not None and pending.thread is None:
+            return
+        route_channel_id = str(pending.thread.id) if pending is not None else chat_id
 
         async def _typing_loop() -> None:
             try:
@@ -4147,7 +4154,7 @@ class DiscordAdapter(BasePlatformAdapter):
                     try:
                         route = discord.http.Route(
                             "POST", "/channels/{channel_id}/typing",
-                            channel_id=chat_id,
+                            channel_id=route_channel_id,
                         )
                         await self._client.http.request(route)
                     except asyncio.CancelledError:
@@ -4192,9 +4199,7 @@ class DiscordAdapter(BasePlatformAdapter):
             return {"name": "Unknown", "type": "dm"}
 
         try:
-            channel = self._client.get_channel(int(chat_id))
-            if not channel:
-                channel = await self._client.fetch_channel(int(chat_id))
+            channel = await self._resolve_channel(chat_id)
 
             if not channel:
                 return {"name": str(chat_id), "type": "dm"}
@@ -5831,6 +5836,17 @@ class DiscordAdapter(BasePlatformAdapter):
             logger.warning("[%s] Failed to fetch channel history: %s", self.name, e)
             return ""
 
+    async def _resolve_channel(self, channel_id: Any) -> Any:
+        """Cached ``get_channel`` first, REST ``fetch_channel`` on miss (raises on API error).
+        An auto-thread keyed at ingest opens here on its first send (adapter_lazy_auto_thread)."""
+        pending = self._pending_auto_thread(channel_id)
+        if pending is not None:
+            return await self._open_pending_auto_thread(pending)
+        channel = self._client.get_channel(int(channel_id))
+        if not channel:
+            channel = await self._client.fetch_channel(int(channel_id))
+        return channel
+
     def _thread_parent_channel(self, channel: Any) -> Any:
         """Return the parent text channel when invoked from a thread."""
         return getattr(channel, "parent", None) or channel
@@ -6028,6 +6044,15 @@ class DiscordAdapter(BasePlatformAdapter):
         cleaned = re.sub(r"\s+", " ", str(name or "")).strip()
         if not cleaned:
             return False
+        # An auto-thread not opened yet takes the rename when (if) the turn first sends; a silent
+        # turn never renames anything.
+        if self._defer_auto_thread_rename(thread_id, name, only_if_current_name):
+            return False
+        # An opened auto-thread may carry a different id than the turn's key (seed-message
+        # fallback); rename the thread that actually exists.
+        opened = self._pending_auto_thread(thread_id)
+        if opened is not None and opened.thread is not None:
+            thread_id_int = int(opened.thread.id)
         # Discord thread names are budgeted in UTF-16 code units (emoji count
         # double) — truncate with the UTF-16 helpers, not code-point slices.
         from gateway.platforms.base import utf16_len, _prefix_within_utf16_limit
@@ -6203,9 +6228,7 @@ class DiscordAdapter(BasePlatformAdapter):
             if metadata and metadata.get("thread_id"):
                 target_id = metadata["thread_id"]
 
-            channel = self._client.get_channel(int(target_id))
-            if not channel:
-                channel = await self._client.fetch_channel(int(target_id))
+            channel = await self._resolve_channel(target_id)
 
             # Keep the approval request self-contained in plain message content.
             # Discord embeds can be invisible or visually separated from the
@@ -6297,9 +6320,7 @@ class DiscordAdapter(BasePlatformAdapter):
             if metadata and metadata.get("thread_id"):
                 target_id = metadata["thread_id"]
 
-            channel = self._client.get_channel(int(target_id))
-            if not channel:
-                channel = await self._client.fetch_channel(int(target_id))
+            channel = await self._resolve_channel(target_id)
 
             # Embed description limit is 4096; message usually fits easily.
             max_desc = 4088
@@ -6364,9 +6385,7 @@ class DiscordAdapter(BasePlatformAdapter):
             if metadata and metadata.get("thread_id"):
                 target_id = metadata["thread_id"]
 
-            channel = self._client.get_channel(int(target_id))
-            if not channel:
-                channel = await self._client.fetch_channel(int(target_id))
+            channel = await self._resolve_channel(target_id)
 
             # Discord embed description limit is 4096; trim conservatively.
             max_desc = 4088
@@ -6469,9 +6488,7 @@ class DiscordAdapter(BasePlatformAdapter):
             return SendResult(success=False, error="Not connected")
         try:
             target_id = metadata.get("thread_id") if metadata and metadata.get("thread_id") else chat_id
-            channel = self._client.get_channel(int(target_id))
-            if not channel:
-                channel = await self._client.fetch_channel(int(target_id))
+            channel = await self._resolve_channel(target_id)
 
             default_hint = f" (default: {default})" if default else ""
             embed = discord.Embed(
@@ -6521,9 +6538,7 @@ class DiscordAdapter(BasePlatformAdapter):
             if metadata and metadata.get("thread_id"):
                 target_id = metadata["thread_id"]
 
-            channel = self._client.get_channel(int(target_id))
-            if not channel:
-                channel = await self._client.fetch_channel(int(target_id))
+            channel = await self._resolve_channel(target_id)
 
             try:
                 from hermes_cli.providers import get_label
@@ -6582,9 +6597,7 @@ class DiscordAdapter(BasePlatformAdapter):
             if metadata and metadata.get("thread_id"):
                 target_id = metadata["thread_id"]
 
-            channel = self._client.get_channel(int(target_id))
-            if not channel:
-                channel = await self._client.fetch_channel(int(target_id))
+            channel = await self._resolve_channel(target_id)
 
             embed = discord.Embed(
                 title="⚙ " + (title.splitlines()[0] if title else "Choose an option"),
@@ -6913,43 +6926,14 @@ class DiscordAdapter(BasePlatformAdapter):
             auto_thread = os.getenv("DISCORD_AUTO_THREAD", "true").lower() in {"true", "1", "yes"}
             is_reply_message = getattr(message, "type", None) == discord.MessageType.reply
             if auto_thread and not skip_thread and not is_voice_linked_channel and not is_reply_message:
-                thread = await self._auto_create_thread(message)
-                if thread:
-                    parent_channel_id = str(message.channel.id)
-                    is_thread = True
-                    thread_id = str(thread.id)
-                    auto_threaded_channel = thread
-                    self._threads.mark(thread_id)
-                    # Pre-seed dedup: when _auto_create_thread creates a thread
-                    # via message.create_thread(), Discord fires a second
-                    # MESSAGE_CREATE event for the "thread starter message".
-                    # That starter message carries id == thread.id and may
-                    # arrive with type=default (not type=21/thread_starter_message),
-                    # so the type filter above does not catch it.  Marking the
-                    # thread id in the dedup cache now ensures that duplicate
-                    # event is dropped before it can trigger a second agent run.
-                    # Fixes #51057.
-                    self._dedup.is_duplicate(str(thread.id))
-                else:
-                    # Auto-threading is the configured routing target for this
-                    # message; if it fails we must NOT silently fall back to an
-                    # inline parent-channel reply (#20243). That breaks
-                    # thread-first Discord workflows by dumping a new task into
-                    # a shared channel. Surface a short visible error so the
-                    # user can retry once Discord recovers, and skip agent
-                    # invocation for this message.
-                    try:
-                        await message.channel.send(
-                            "⚠️ Hermes could not create a Discord thread for "
-                            "this message, so the request was not processed. Please retry."
-                        )
-                    except Exception as notify_error:
-                        logger.warning(
-                            "[%s] Failed to notify user of auto-thread failure: %s",
-                            self.name,
-                            notify_error,
-                        )
-                    return
+                # Lazy (#245): the thread opens on the turn's first send, so a silent turn leaves
+                # the channel untouched. Key the turn on the thread id it will get (the starter
+                # message's id); creation, dedup pre-seed, participation and the #20243 failure
+                # notice happen at send time (adapter_lazy_auto_thread).
+                auto_threaded_channel = self._register_pending_auto_thread(message)
+                parent_channel_id = str(message.channel.id)
+                is_thread = True
+                thread_id = str(auto_threaded_channel.id)
 
         referenced_attachments = []
         reference = getattr(message, "reference", None)
@@ -7298,7 +7282,8 @@ class DiscordAdapter(BasePlatformAdapter):
         # observe-only message is not participation: marking on it let a bot
         # that merely watched a thread answer every later un-mentioned message
         # there (#140).
-        if thread_id and not observe_only:
+        # A pending auto-thread is marked when it opens: a silent turn has no thread to join.
+        if thread_id and not observe_only and self._unopened_auto_thread(thread_id) is None:
             self._threads.mark(thread_id)
 
         # Only batch plain text messages — commands, media, etc. dispatch

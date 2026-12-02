@@ -806,13 +806,17 @@ async def test_auto_thread_creates_thread_and_redirects(adapter, monkeypatch):
 
     await adapter._handle_message(msg)
 
-    adapter._auto_create_thread.assert_awaited_once_with(msg)
+    # Keyed on the thread the first send opens (the starter's id), not created at ingest (#245).
+    adapter._auto_create_thread.assert_not_awaited()
     assert len(captured_events) == 1
     event = captured_events[0]
-    assert event.source.chat_id == "999"  # redirected to thread
+    assert event.source.chat_id == str(msg.id)  # redirected to thread
     assert event.source.chat_type == "thread"
-    assert event.source.thread_id == "999"
+    assert event.source.thread_id == str(msg.id)
     assert event.source.auto_thread_created is True
+    pending = adapter._pending_auto_thread(event.source.chat_id)
+    assert await adapter._open_pending_auto_thread(pending) is thread
+    adapter._auto_create_thread.assert_awaited_once_with(msg)
 
 
 @pytest.mark.asyncio
@@ -863,9 +867,9 @@ async def test_auto_thread_enabled_by_default_slash_commands(adapter, monkeypatc
 
     await adapter._handle_message(msg)
 
-    adapter._auto_create_thread.assert_awaited_once()
+    adapter._auto_create_thread.assert_not_awaited()  # opens on first send (#245)
     assert len(captured_events) == 1
-    assert captured_events[0].source.chat_id == "999"  # redirected to thread
+    assert captured_events[0].source.chat_id == str(msg.id)  # redirected to thread
     assert captured_events[0].source.chat_type == "thread"
 
 
