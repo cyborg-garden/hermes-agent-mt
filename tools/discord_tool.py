@@ -28,6 +28,7 @@ actionable guidance the model can relay to the user.
 import json
 import logging
 import os
+import sys
 import threading
 import urllib.error
 import urllib.parse
@@ -986,14 +987,20 @@ def check_discord_tool_requirements() -> bool:
 
 # Reads of "the current channel". A mention's turn is keyed on its lazy auto-thread's id before
 # the thread exists (adapter_lazy_auto_thread), so these read the parent until it opens.
-_CHANNEL_READ_ACTIONS = frozenset({"fetch_messages", "list_pins", "channel_info"})
+# channel_info is left out: it returns a channel id, and the model would reply to the parent.
+_CHANNEL_READ_ACTIONS = frozenset({"fetch_messages", "list_pins"})
 
 
 def _live_discord_adapter() -> Any:
-    """The running gateway's Discord adapter, or None outside the gateway (cron, CLI)."""
+    """The running gateway's Discord adapter, or None outside the gateway (cron, CLI).
+
+    ``gateway.run`` is only read when already loaded: importing it switches the process into
+    gateway mode."""
+    gateway_run = sys.modules.get("gateway.run")
+    if gateway_run is None:
+        return None
     from gateway.config import Platform
-    from gateway.run import _gateway_runner_ref
-    runner = _gateway_runner_ref()
+    runner = gateway_run._gateway_runner_ref()
     return runner.adapters.get(Platform.DISCORD) if runner is not None else None
 
 

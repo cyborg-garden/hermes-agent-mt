@@ -1326,7 +1326,13 @@ class TestPendingAutoThreadReads:
         return adapter, pending
 
     def _live(self, monkeypatch, adapter):
-        monkeypatch.setattr("tools.discord_tool._live_discord_adapter", lambda: adapter)
+        import sys
+        import types
+        from gateway.config import Platform
+        runner = types.SimpleNamespace(adapters={Platform.DISCORD: adapter} if adapter else {})
+        fake_run = types.ModuleType("gateway.run")
+        fake_run._gateway_runner_ref = lambda: runner
+        monkeypatch.setitem(sys.modules, "gateway.run", fake_run)
 
     @patch("tools.discord_tool._discord_request")
     def test_fetch_messages_reads_parent_while_pending(self, mock_req, monkeypatch):
@@ -1375,3 +1381,23 @@ class TestPendingAutoThreadReads:
         mock_req.return_value = {"id": "800", "name": "n"}
         discord_core(action="create_thread", channel_id=self.THREAD, name="n")
         assert mock_req.call_args.args[1] == f"/channels/{self.THREAD}/threads"
+
+    @patch("tools.discord_tool._discord_request")
+    def test_channel_info_is_not_redirected(self, mock_req, monkeypatch):
+        """channel_info returns an id the model may reply to, so it must stay on the thread id."""
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        adapter, _ = self._adapter()
+        self._live(monkeypatch, adapter)
+        mock_req.return_value = {"id": self.THREAD, "name": "t", "type": 11}
+        discord_admin_handler(action="channel_info", channel_id=self.THREAD)
+        assert mock_req.call_args.args[1] == f"/channels/{self.THREAD}"
+
+    @patch("tools.discord_tool._discord_request")
+    def test_outside_gateway_does_not_import_gateway_run(self, mock_req, monkeypatch):
+        import sys
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        monkeypatch.delitem(sys.modules, "gateway.run", raising=False)
+        mock_req.return_value = []
+        discord_core(action="fetch_messages", channel_id=self.THREAD)
+        assert "gateway.run" not in sys.modules
+        assert mock_req.call_args.args[1] == f"/channels/{self.THREAD}/messages"
