@@ -74,93 +74,89 @@ def test_entry_fields_are_refused_before_use(entry, bad):
     assert verdict.startswith(bad) if bad else verdict == ""
 
 
-# ── fork: upstream-sync tolerance for entries upstream published and whose source has moved ──
+# ── fork: on an upstream-sync pull request, entries unchanged from upstream are inherited ──
 
-_ENTRY = "plugin-catalog/gone.yaml"
+_ENTRY = "plugin-catalog/inherited.yaml"
 
 
 @pytest.fixture
 def synced(tmp_path, monkeypatch):
-    """A checkout holding one catalog entry, with the commit that stands for the synced upstream release."""
+    """A checkout holding one catalog entry, with the commit that stands for the synced upstream release.
+    ``validated`` records each entry the gate actually ran; ``fail`` makes those entries fail."""
     import subprocess
+    from types import SimpleNamespace
 
     def git(*args):
         return subprocess.run(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", *args],
                               cwd=tmp_path, check=True, capture_output=True, text=True).stdout.strip()
     git("init", "-q")
     (tmp_path / "plugin-catalog").mkdir()
-    (tmp_path / _ENTRY).write_text("repo: https://fixture.invalid/gone\nsha: " + "a" * 40 + "\n", encoding="utf-8")
+    (tmp_path / _ENTRY).write_text("repo: https://fixture.invalid/p\nsha: " + "a" * 40 + "\n", encoding="utf-8")
     git("add", "-A")
     git("commit", "-qm", "upstream release")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("CHANGED_FILES", _ENTRY)
     monkeypatch.setenv("IS_UPSTREAM_SYNC", "true")
     monkeypatch.setenv("SYNC_UPSTREAM_COMMIT", git("rev-parse", "HEAD"))
-    return tmp_path
+    state = SimpleNamespace(root=tmp_path, validated=[], fail=False)
 
-
-def _fail_with(monkeypatch, error):
     def validate_entry(entry, workroot):
-        raise error
+        state.validated.append(entry)
+        if state.fail:
+            raise gate.EntryRejected("hermes plugins validate failed")
     monkeypatch.setattr(gate, "validate_entry", validate_entry)
+    return state
 
 
-def test_sync_pr_tolerates_an_unresolvable_entry_unchanged_from_upstream_and_lists_it(synced, monkeypatch, capsys):
-    _fail_with(monkeypatch, gate.PinUnresolved("clone failed for https://fixture.invalid/gone"))
+def test_sync_pr_does_not_revalidate_an_entry_unchanged_from_upstream_and_lists_it(synced, capsys):
+    synced.fail = True  # it would fail if it ran
     assert gate.main([]) == 0
     out = capsys.readouterr().out
-    assert f"::warning file={_ENTRY}::tolerated" in out and "clone failed" in out
-    assert "TOLERATED: 1 entry" in out and f"  - {_ENTRY}" in out
-    assert "::error" not in out
+    assert synced.validated == []
+    assert "not re-validated: 1 entry" in out and f"  - {_ENTRY}" in out
+    assert "INHERITED: 1 entry" in out and "::error" not in out
 
 
-def test_an_entry_the_fork_edited_is_not_tolerated(synced, monkeypatch, capsys):
-    (synced / _ENTRY).write_text((synced / _ENTRY).read_text(encoding="utf-8") + "\n", encoding="utf-8")
-    _fail_with(monkeypatch, gate.PinUnresolved("clone failed for https://fixture.invalid/gone"))
+def test_sync_pr_validates_an_entry_the_fork_edited(synced, capsys):
+    (synced.root / _ENTRY).write_text((synced.root / _ENTRY).read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    synced.fail = True
     assert gate.main([]) == 1
-    assert f"::error file={_ENTRY}::clone failed" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert synced.validated == [_ENTRY]
+    assert f"::error file={_ENTRY}::" in out and "INHERITED" not in out
 
 
-def test_an_entry_the_fork_added_is_not_tolerated(synced, monkeypatch, capsys):
+def test_sync_pr_validates_an_entry_the_fork_added_beside_inherited_ones(synced, monkeypatch, capsys):
     added = "plugin-catalog/ours.yaml"
-    (synced / added).write_text("repo: https://fixture.invalid/ours\n", encoding="utf-8")
-    monkeypatch.setenv("CHANGED_FILES", added)
-    _fail_with(monkeypatch, gate.PinUnresolved("pinned sha is not a commit object"))
-    assert gate.main([]) == 1
-    assert f"::error file={added}::" in capsys.readouterr().out
+    (synced.root / added).write_text("repo: https://fixture.invalid/ours\n", encoding="utf-8")
+    monkeypatch.setenv("CHANGED_FILES", f"{_ENTRY}\n{added}")
+    assert gate.main([]) == 0
+    out = capsys.readouterr().out
+    assert synced.validated == [added]
+    assert f"✅ PASS: {added}" in out and "INHERITED: 1 entry" in out
+    synced.validated.clear()
+    synced.fail = True
+    assert gate.main([]) == 1 and synced.validated == [added]
 
 
-def test_only_an_unresolvable_source_is_tolerated(synced, monkeypatch, capsys):
-    # The entry resolves but its plugin fails a gate: upstream's bytes do not excuse that.
-    _fail_with(monkeypatch, gate.EntryRejected("hermes plugins validate failed"))
-    assert gate.main([]) == 1
-    assert "TOLERATED" not in capsys.readouterr().out
+def test_a_symlinked_entry_is_never_inherited(synced):
+    target = synced.root / "plugin-catalog" / "real.yaml"
+    (synced.root / _ENTRY).rename(target)
+    (synced.root / _ENTRY).symlink_to(target)
+    assert gate.main([]) == 0  # the stub passes it; what matters is that the gate ran on it
+    assert synced.validated == [_ENTRY]
 
 
 @pytest.mark.parametrize("env", [
     {"IS_UPSTREAM_SYNC": "false"},
+    {"IS_UPSTREAM_SYNC": ""},
     {"SYNC_UPSTREAM_COMMIT": ""},
     {"SYNC_UPSTREAM_COMMIT": "main"},
 ])
-def test_nothing_is_tolerated_outside_a_sync_pr_with_a_named_upstream_commit(synced, monkeypatch, env):
+def test_every_entry_is_validated_outside_a_sync_pr_with_a_named_upstream_commit(synced, monkeypatch, capsys, env):
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    _fail_with(monkeypatch, gate.PinUnresolved("clone failed for https://fixture.invalid/gone"))
+    synced.fail = True
     assert gate.main([]) == 1
-
-
-def test_a_missing_repo_and_a_missing_pin_are_the_unresolvable_refusals(tmp_path, monkeypatch):
-    import subprocess
-
-    # The gate bounds each git call with coreutils ``timeout``, which macOS lacks: run git directly.
-    monkeypatch.setattr(gate, "_run", lambda argv, timeout=None, **kwargs: subprocess.run(
-        argv, stdin=subprocess.DEVNULL, check=False, **kwargs))
-    with pytest.raises(gate.PinUnresolved, match="clone failed"):
-        gate._checkout_pin(str(tmp_path / "no-such-repo"), "a" * 40, str(tmp_path / "c1"))
-    origin = tmp_path / "origin"
-    origin.mkdir()
-    for args in (["init", "-q"], ["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "x",
-                                  "--allow-empty"]):
-        subprocess.run(["git", *args], cwd=origin, check=True, capture_output=True)
-    with pytest.raises(gate.PinUnresolved, match="not a commit object"):
-        gate._checkout_pin(str(origin), "b" * 40, str(tmp_path / "c2"))
+    assert synced.validated == [_ENTRY]
+    assert "INHERITED" not in capsys.readouterr().out

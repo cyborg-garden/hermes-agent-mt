@@ -21,13 +21,12 @@ and silently drain the remaining entry list. Run it with ``python3 -I``: cwd is 
 
 Fork: on an upstream-sync pull request (``IS_UPSTREAM_SYNC=true`` with ``SYNC_UPSTREAM_COMMIT`` naming
 the synced upstream commit, both set by the workflow from the ``upstream-sync-auto`` label), an entry
-whose source no longer resolves is tolerated when the entry file is byte-identical to upstream's at that
-commit: upstream admitted it at its own review and its third-party repo has since moved. Only the
-"does not clone / pin is not a reachable commit" refusals qualify; every other gate still fails the
-entry, an entry the fork added or edited is never tolerated, and each tolerated entry is listed.
+whose file is byte-identical to upstream's at that commit is inherited: upstream admitted it at its own
+review, and a sync carries over a thousand of them. Inherited entries are not cloned or validated again;
+they are counted and listed. An entry the fork added, or edited by a single byte, runs every gate. Any
+other pull request validates every changed entry, as before.
 
-Exit 0 = every entry passed or was tolerated, 1 = at least one failed (one ``::error file=<entry>::``
-line each).
+Exit 0 = every validated entry passed, 1 = at least one failed (one ``::error file=<entry>::`` line each).
 """
 
 from __future__ import annotations
@@ -92,10 +91,6 @@ _PROVENANCE = "https://slsa.dev/provenance/v1"
 
 class EntryRejected(Exception):
     """The entry fails the gate; the message is the ``::error`` text."""
-
-
-class PinUnresolved(EntryRejected):
-    """The entry's repo does not clone, or its pin is not a reachable commit there."""
 
 
 def _run(argv: list[str], timeout: int | None = None, **kwargs) -> subprocess.CompletedProcess:
@@ -164,16 +159,16 @@ def escaping_symlink(clone_dir: str) -> str | None:
 def _checkout_pin(repo: str, sha: str, clone_dir: str) -> None:
     # Full clone (no --depth 1): the pinned sha may not be the branch tip.
     if _run(["git", "clone", repo, clone_dir], timeout=_CLONE_SECONDS).returncode != 0:
-        raise PinUnresolved(f"clone failed for {repo}")
+        raise EntryRejected(f"clone failed for {repo}")
     # The pin must name a commit object -- a tag-object sha would peel to a commit the reviewer
     # never declared as the pin.
     kind = _run(["git", "-C", clone_dir, "cat-file", "-t", sha],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     if _substituted(kind.stdout) != "commit":
-        raise PinUnresolved(f"pinned sha {sha} is not a commit object in {repo}")
+        raise EntryRejected(f"pinned sha {sha} is not a commit object in {repo}")
     # SUPPLY-CHAIN GATE: the pinned sha must be reachable in the repo.
     if _run(["git", "-C", clone_dir, "checkout", "--detach", sha]).returncode != 0:
-        raise PinUnresolved(f"pinned sha {sha} is not reachable in {repo}")
+        raise EntryRejected(f"pinned sha {sha} is not reachable in {repo}")
 
 
 def _check_confinement(clone_dir: str, plugin_dir: str, subdir: str) -> None:
@@ -314,32 +309,30 @@ def main(argv: list[str] | None = None) -> int:
     # Line-buffered so log lines interleave with the children's output in order.
     sys.stdout.reconfigure(line_buffering=True, errors="surrogateescape")  # type: ignore[attr-defined]
     failed = False
-    tolerated: list[str] = []
+    inherited: list[str] = []
     upstream = synced_upstream_commit()
     workroot = os.path.realpath(tempfile.mkdtemp(prefix="tmp."))
     for entry in filter(None, os.environ["CHANGED_FILES"].split("\n")):
+        if identical_to_upstream(entry, upstream):
+            inherited.append(entry)
+            continue
         print(f"::group::validate {entry}")
         try:
             validate_entry(entry, workroot)
             print(f"✅ PASS: {entry}")
-        except PinUnresolved as unresolved:
-            if identical_to_upstream(entry, upstream):
-                print(f"::warning file={entry}::tolerated, unchanged from upstream {upstream}: {unresolved}")
-                tolerated.append(entry)
-            else:
-                print(f"::error file={entry}::{unresolved}")
-                failed = True
         except EntryRejected as rejected:
             print(f"::error file={entry}::{rejected}")
             failed = True
         print("::endgroup::")
     shutil.rmtree(workroot)
 
-    if tolerated:
-        print(f"⚠ TOLERATED: {len(tolerated)} entry(ies) unchanged from upstream {upstream} whose source no "
-              "longer resolves; they were not validated at their pins:")
-        for entry in tolerated:
+    if inherited:
+        print(f"::group::inherited from upstream {upstream}, not re-validated: {len(inherited)} entry(ies)")
+        for entry in inherited:
             print(f"  - {entry}")
+        print("::endgroup::")
+        print(f"ℹ INHERITED: {len(inherited)} entry(ies) byte-identical to upstream {upstream} were not "
+              "re-validated (listed above)")
     if failed:
         print("❌ FAIL: one or more catalog entries failed pinned-source validation")
         return 1
