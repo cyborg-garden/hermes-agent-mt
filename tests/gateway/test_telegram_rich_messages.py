@@ -158,6 +158,16 @@ def test_literal_hash_fences_close_like_commonmark(content, expected):
     assert escape_literal_hash_prefixes(content) == expected
 
 
+def _fastest(build, content: str, runs: int = 3) -> float:
+    """The fastest of ``runs`` builds of ``content``, in seconds: the run least disturbed by the host."""
+    best = float("inf")
+    for _ in range(runs):
+        started = time.perf_counter()
+        build(content)
+        best = min(best, time.perf_counter() - started)
+    return best
+
+
 def test_rich_payload_is_linear_in_unclosed_backtick_runs():
     """A full rich-cap reply of unclosed backtick runs of distinct lengths (`a``a```a...) builds its
     payload well inside one second; a per-run rescan blocked the event loop for seconds."""
@@ -168,11 +178,15 @@ def test_rich_payload_is_linear_in_unclosed_backtick_runs():
         k += 1
     content = "#89\n" + "".join(runs)[: adapter.RICH_MESSAGE_MAX_CHARS - 4]
 
-    started = time.perf_counter()
     payload = adapter._rich_message_payload(content)
 
-    assert time.perf_counter() - started < 1.0
     assert payload["markdown"].startswith("\\#89")
+    # mt: the budget is measured against a plain reply of the same size built in this process, not in
+    # seconds, so it holds on a slow or busy host. The single pass costs about 80 times the plain
+    # reply; the per-run rescan it replaced cost about 1,900 times (3.6 s where this takes 0.25 s).
+    plain = "#89\n" + ("word " * adapter.RICH_MESSAGE_MAX_CHARS)[: adapter.RICH_MESSAGE_MAX_CHARS - 4]
+    build = adapter._rich_message_payload
+    assert _fastest(build, content) < 400 * _fastest(build, plain, runs=7)
 
     # Fence-like lines that never close, and backtick runs split by paragraphs.
     unit = "```py\ntext ``` trailing\n#89\n> ```\n`open\n\n"
