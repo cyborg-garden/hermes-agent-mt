@@ -481,6 +481,132 @@ def _get_managed_fal_client(managed_gateway):
         return _managed_fal_client
 
 
+_REMOTE_IMAGE_PREFIXES = ("http://", "https://", "data:")
+
+
+def _upload_local_source_images(source_images: list, task_id: Optional[str] = None) -> list:
+    """Replace local file paths with FAL-hosted URLs; pass URLs through.
+
+    FAL edit endpoints fetch every entry of ``image_urls`` over the network,
+    so a path such as ``/opt/data/work/frame.png`` fails there with
+    ``file_download_error``. The tool schema promises that local paths work.
+
+    The file is read through ``tools.image_source``, the same resolver the
+    vision tool uses: sandbox confinement, the shared credential-read guard,
+    the ingest size cap and the image signature check all apply.
+    """
+    resolved: list = []
+    for src in source_images:
+        if src.lower().startswith(_REMOTE_IMAGE_PREFIXES):
+            resolved.append(src)
+            continue
+        if _resolve_managed_fal_gateway() is not None:
+            raise ValueError(
+                f"Local source image '{src}' cannot be sent through the managed "
+                "image gateway. Pass a public URL instead."
+            )
+        from model_tools import _run_async
+        from tools.image_source import ImageResolutionError, ResolveContext, resolve_image_source
+
+        try:
+            image = _run_async(resolve_image_source(src, ResolveContext(task_id=task_id)))
+        except ImageResolutionError as exc:
+            raise ValueError(f"Cannot use source image '{src}': {exc}") from exc
+        # Strip EXIF (GPS, device, timestamps) before the bytes leave.
+        data, mime = _strip_image_metadata(image.data, image.mime)
+        _load_fal_client()
+        resolved.append(fal_client.upload(data, mime))
+    return resolved
+
+
+def _strip_jpeg_metadata_segments(data: bytes) -> bytes:
+    """Drop EXIF/XMP/comment segments from a JPEG without touching pixels.
+
+    Keeps the ICC colour profile (APP2 ``ICC_PROFILE``) and Adobe colour info
+    (APP14 ``Adobe``). Anything unexpected returns the input unchanged.
+    """
+    if not data.startswith(b"\xff\xd8"):
+        return data
+    out = bytearray(b"\xff\xd8")
+    i = 2
+    n = len(data)
+    while i + 1 < n:
+        if data[i] != 0xFF:
+            return data
+        while i + 1 < n and data[i + 1] == 0xFF:  # fill bytes
+            i += 1
+        marker = data[i + 1]
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:  # standalone markers
+            out += data[i:i + 2]
+            i += 2
+            continue
+        if marker == 0xDA:  # start of scan: the rest is image data
+            out += data[i:]
+            return bytes(out)
+        if i + 4 > n:
+            return data
+        length = int.from_bytes(data[i + 2:i + 4], "big")
+        if length < 2 or i + 2 + length > n:
+            return data
+        segment = data[i:i + 2 + length]
+        body = segment[4:]
+        keep = True
+        if 0xE1 <= marker <= 0xEF or marker == 0xFE:
+            keep = (
+                (marker == 0xE2 and body.startswith(b"ICC_PROFILE\x00"))
+                or (marker == 0xEE and body.startswith(b"Adobe"))
+            )
+        if keep:
+            out += segment
+        i += 2 + length
+    return data
+
+
+def _strip_image_metadata(data: bytes, mime: str) -> tuple[bytes, str]:
+    """Remove EXIF (GPS, device, timestamps) before an image leaves the machine.
+
+    JPEG: metadata segments are dropped losslessly, unless the EXIF says the
+    pixels must be rotated, in which case the image is rotated and re-encoded.
+    PNG and WebP are re-saved without metadata. The colour profile is kept.
+    Without Pillow, or on any failure, JPEG falls back to the segment strip
+    and other formats go unchanged.
+    """
+    import io
+
+    try:
+        from PIL import Image, ImageOps
+    except Exception:  # noqa: BLE001 - Pillow is optional
+        return (_strip_jpeg_metadata_segments(data), mime) if mime == "image/jpeg" else (data, mime)
+    try:
+        img = Image.open(io.BytesIO(data))
+        icc = img.info.get("icc_profile")
+    except Exception:  # noqa: BLE001 - undecodable: send as-is, FAL will refuse it
+        return data, mime
+    if mime == "image/jpeg" and img.getexif().get(0x0112, 1) in (1, None):
+        stripped = _strip_jpeg_metadata_segments(data)
+        try:
+            Image.open(io.BytesIO(stripped)).load()  # never send a broken file
+            return stripped, mime
+        except Exception:  # noqa: BLE001 - fall through to a clean re-encode
+            logger.debug("lossless JPEG strip did not decode; re-encoding")
+    try:
+        fmt = {"image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WEBP"}.get(mime)
+        if fmt is None:
+            return data, mime
+        img = ImageOps.exif_transpose(img)
+        if fmt == "JPEG":
+            img = img.convert("RGB")
+        options: dict = {"icc_profile": icc} if icc else {}
+        if fmt in ("JPEG", "WEBP"):
+            options["quality"] = 95
+        buf = io.BytesIO()
+        img.save(buf, format=fmt, **options)
+        return buf.getvalue(), mime
+    except Exception:  # noqa: BLE001 - never block generation on metadata stripping
+        logger.debug("metadata strip skipped for %s source", mime, exc_info=True)
+        return data, mime
+
+
 def _submit_fal_request(model: str, arguments: Dict[str, Any]):
     """Submit a FAL request using direct credentials or the managed queue gateway."""
     # Trigger the lazy import on first call. Idempotent.
@@ -938,10 +1064,7 @@ def image_generate_tool(
             # Clamp reference count to the model's declared cap.
             max_refs = int(meta.get("max_reference_images") or 1)
             clamped_sources = source_images[:max_refs] if max_refs > 0 else source_images
-            # FAL downloads every source itself, so a path on this machine is
-            # useless to it. Inline local files (after clamping, so dropped
-            # references are never read) as size-capped data: URLs.
-            clamped_sources = [_inline_local_source(src, task_id) for src in clamped_sources]
+            clamped_sources = _upload_local_source_images(clamped_sources, task_id)
             arguments = _build_fal_edit_payload(
                 model_id, prompt, clamped_sources, aspect_lc,
                 seed=seed, overrides=overrides,
@@ -1025,13 +1148,11 @@ def image_generate_tool(
     except Exception as e:
         generation_time = (datetime.datetime.now() - start_time).total_seconds()
         error_msg = f"Error generating image: {str(e)}"
-        # The exception text can echo the request (inlined base64 images), so
-        # log a bounded message and keep the traceback at debug level only.
+        # Provider validation errors can echo the request; keep log lines and
+        # the model-facing text bounded. The traceback goes to debug only.
         logger.error("%s", error_msg[:2000])
         logger.debug("image generation traceback", exc_info=True)
 
-        # Provider validation errors can echo the request, including inlined
-        # base64 images; keep the model-facing text short.
         error_text = str(e)
         if len(error_text) > 1000:
             error_text = error_text[:1000] + "… [truncated]"
@@ -1552,170 +1673,6 @@ def _handle_image_generate(args, **kw):
         task_id=task_id,
     )
     return _postprocess_image_generate_result(raw, task_id=task_id)
-
-
-# FAL request bodies carry inlined images as base64 (4/3 larger), so keep each
-# source well under typical request limits.
-_INLINE_SOURCE_MAX_BYTES = 8 * 1024 * 1024
-_INLINE_SOURCE_MAX_SIDE = 4096
-
-
-def _inline_local_source(src: Any, task_id: str | None) -> Any:
-    """Return ``src`` as a ``data:`` URL when it names a local file.
-
-    URLs, ``data:`` URLs and empty values pass through unchanged. Local paths
-    go through ``tools.image_source``, which applies the same confinement,
-    secret-file guard and image sniff as the vision tool. Images over
-    ``_INLINE_SOURCE_MAX_BYTES`` are downscaled; SVG is refused.
-    """
-    if not isinstance(src, str) or not src.strip():
-        return src
-    s = src.strip()
-    if s.lower().startswith(("http://", "https://", "data:")):
-        return s
-    import base64
-
-    from model_tools import _run_async
-    from tools.image_source import ImageResolutionError, ResolveContext, resolve_image_source
-
-    try:
-        resolved = _run_async(resolve_image_source(s, ResolveContext(task_id=task_id)))
-    except ImageResolutionError as exc:
-        raise ValueError(
-            f"Could not read the source image {s!r}: {exc}. Pass a public http(s) "
-            "URL or the path of an image file this agent can read."
-        ) from exc
-    if resolved.mime == "image/svg+xml":
-        raise ValueError(
-            f"Source image {s!r} is an SVG; convert it to PNG first."
-        )
-    data, mime = resolved.data, resolved.mime
-    if len(data) <= _INLINE_SOURCE_MAX_BYTES:
-        data, mime = _strip_image_metadata(data, mime)
-    if len(data) > _INLINE_SOURCE_MAX_BYTES:  # also catches growth from re-saving
-        data, mime = _shrink_source_image(data, s)
-    encoded = base64.b64encode(data).decode("ascii")
-    return f"data:{mime};base64,{encoded}"
-
-
-def _strip_jpeg_metadata_segments(data: bytes) -> bytes:
-    """Drop EXIF/XMP/comment segments from a JPEG without touching pixels.
-
-    Keeps the ICC colour profile (APP2 ``ICC_PROFILE``) and Adobe colour info
-    (APP14 ``Adobe``). Anything unexpected returns the input unchanged.
-    """
-    if not data.startswith(b"\xff\xd8"):
-        return data
-    out = bytearray(b"\xff\xd8")
-    i = 2
-    n = len(data)
-    while i + 1 < n:
-        if data[i] != 0xFF:
-            return data
-        while i + 1 < n and data[i + 1] == 0xFF:  # fill bytes
-            i += 1
-        marker = data[i + 1]
-        if marker == 0x01 or 0xD0 <= marker <= 0xD7:  # standalone markers
-            out += data[i:i + 2]
-            i += 2
-            continue
-        if marker == 0xDA:  # start of scan: the rest is image data
-            out += data[i:]
-            return bytes(out)
-        if i + 4 > n:
-            return data
-        length = int.from_bytes(data[i + 2:i + 4], "big")
-        if length < 2 or i + 2 + length > n:
-            return data
-        segment = data[i:i + 2 + length]
-        body = segment[4:]
-        keep = True
-        if 0xE1 <= marker <= 0xEF or marker == 0xFE:
-            keep = (
-                (marker == 0xE2 and body.startswith(b"ICC_PROFILE\x00"))
-                or (marker == 0xEE and body.startswith(b"Adobe"))
-            )
-        if keep:
-            out += segment
-        i += 2 + length
-    return data
-
-
-def _strip_image_metadata(data: bytes, mime: str) -> tuple[bytes, str]:
-    """Remove EXIF (GPS, device, timestamps) before an image leaves the machine.
-
-    JPEG: metadata segments are dropped losslessly, unless the EXIF says the
-    pixels must be rotated, in which case the image is rotated and re-encoded.
-    PNG and WebP are re-saved without metadata. The colour profile is kept.
-    Without Pillow, or on any failure, JPEG falls back to the segment strip
-    and other formats go unchanged.
-    """
-    import io
-
-    try:
-        from PIL import Image, ImageOps
-    except Exception:  # noqa: BLE001 - Pillow is optional
-        return (_strip_jpeg_metadata_segments(data), mime) if mime == "image/jpeg" else (data, mime)
-    try:
-        img = Image.open(io.BytesIO(data))
-        icc = img.info.get("icc_profile")
-    except Exception:  # noqa: BLE001 - undecodable: send as-is, FAL will refuse it
-        return data, mime
-    if mime == "image/jpeg" and img.getexif().get(0x0112, 1) in (1, None):
-        stripped = _strip_jpeg_metadata_segments(data)
-        try:
-            Image.open(io.BytesIO(stripped)).load()  # never send a broken file
-            return stripped, mime
-        except Exception:  # noqa: BLE001 - fall through to a clean re-encode
-            logger.debug("lossless JPEG strip did not decode; re-encoding")
-    try:
-        fmt = {"image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WEBP"}.get(mime)
-        if fmt is None:
-            return data, mime
-        img = ImageOps.exif_transpose(img)
-        if fmt == "JPEG":
-            img = img.convert("RGB")
-        options: dict = {"icc_profile": icc} if icc else {}
-        if fmt in ("JPEG", "WEBP"):
-            options["quality"] = 95
-        buf = io.BytesIO()
-        img.save(buf, format=fmt, **options)
-        return buf.getvalue(), mime
-    except Exception:  # noqa: BLE001 - never block generation on metadata stripping
-        logger.debug("metadata strip skipped for %s source", mime, exc_info=True)
-        return data, mime
-
-
-def _shrink_source_image(data: bytes, src: str) -> tuple[bytes, str]:
-    """Downscale an oversized source image to JPEG under the inline cap."""
-    import io
-
-    too_big = ValueError(
-        f"Source image {src!r} is {len(data) / (1024 * 1024):.1f} MB and could not "
-        f"be shrunk under {_INLINE_SOURCE_MAX_BYTES / (1024 * 1024):.1f} MB. "
-        "Use a smaller image."
-    )
-    try:
-        from PIL import Image
-    except Exception:  # noqa: BLE001 - Pillow is optional
-        raise too_big
-    try:
-        from PIL import ImageOps
-
-        img = Image.open(io.BytesIO(data))
-        icc = img.info.get("icc_profile")
-        img = ImageOps.exif_transpose(img).convert("RGB")
-        side = min(_INLINE_SOURCE_MAX_SIDE, max(img.size))
-        for _ in range(8):
-            img.thumbnail((side, side))
-            buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=85, **({"icc_profile": icc} if icc else {}))
-            if buf.tell() <= _INLINE_SOURCE_MAX_BYTES:
-                return buf.getvalue(), "image/jpeg"
-            side = max(64, int(side * 0.7))
-    except Exception as exc:  # noqa: BLE001 - surfaced as a clear error below
-        raise too_big from exc
-    raise too_big
 
 
 # ---------------------------------------------------------------------------
