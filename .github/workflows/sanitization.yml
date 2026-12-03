@@ -12,11 +12,11 @@ name: sanitization
 # then particulars (semantic, needs OPENROUTER_API_KEY and fails closed).
 # Pinned to a release tag, never @main.
 #
-# Upstream sync PRs (branch upstream-sync-*) are skipped: they carry thousands of
-# upstream files, and the secrets and PII layer cannot be scoped by path, so it
-# would report upstream's own fixtures and contributor map on every sync. Those
-# files are upstream's published content, not ours. The semantic layer is scoped
-# to fork-only paths in sanitize.config.json.
+# Upstream sync PRs (branch upstream-sync-*) run in upstream-sync mode. The gate
+# leaves out files that are byte-identical to what upstream publishes at the same
+# path, and excuses a value only when upstream publishes that same value in that
+# same file. Everything the fork wrote or edited is judged as in pr mode. The
+# branch name only picks the mode; the upstream repo and ref are fixed here.
 
 on:
   pull_request:
@@ -27,9 +27,10 @@ permissions:
 
 jobs:
   sanitize:
-    if: ${{ !startsWith(github.head_ref, 'upstream-sync-') }}
-    uses: cyborg-garden/swarm-map/.github/workflows/sanitization-gate.yml@sanitization-gate-v1.1.1
+    uses: cyborg-garden/swarm-map/.github/workflows/sanitization-gate.yml@sanitization-gate-v1.2.0
     with:
-      mode: ${{ github.event_name == 'pull_request' && 'pr' || 'full-tree' }}
+      mode: ${{ github.event_name != 'pull_request' && 'full-tree' || startsWith(github.head_ref, 'upstream-sync-') && 'upstream-sync' || 'pr' }}
+      upstream_repo: NousResearch/hermes-agent
+      upstream_ref: main
     secrets:
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
