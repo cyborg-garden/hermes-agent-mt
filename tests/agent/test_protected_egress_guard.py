@@ -356,24 +356,35 @@ def test_the_flag_never_clears():
     assert ps.is_protected(a) is True
 
 
+def _store(home):
+    """A storage interface handle on the store in ``home``."""
+    from persistence_assembly import open_persistence, profile_scope
+    return open_persistence(profile_scope(home=home), eager=True)
+
+
+def _new_session(store, session_id, source="cli", **fields):
+    from persistence.conversation.sessions import NewSession
+    store.sessions.create(NewSession(session_id=session_id, source=source, **fields))
+
+
 def test_flag_survives_compression_in_the_session_record(tmp_path):
-    from hermes_state import SessionDB
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = _store(tmp_path)
     a = _agent(session_id="root", _session_db=db, _session_init_model_config={"k": 1})
-    db.create_session(session_id="root", source="cli", model="m",
-                      model_config=a._session_init_model_config)
+    _new_session(db, "root", model="m", model_config=a._session_init_model_config)
     ps.scan(a, [{"role": "tool", "content": TRANSCRIPT}])
+    assert db.sessions.get("root").model_config["_protected"] is True
     # Compression rotates to a continuation created from the same init config.
-    db.create_session(session_id="cont", source="cli", model="m",
-                      model_config=a._session_init_model_config, parent_session_id="root")
-    assert json.loads(db.get_session("cont")["model_config"])["_protected"] is True
+    _new_session(db, "cont", model="m", model_config=a._session_init_model_config,
+                 parent_session_id="root")
+    assert db.sessions.get("cont").model_config["_protected"] is True
     # A continuation created without the flag still inherits it through its parent.
-    db.create_session(session_id="cont2", source="cli", model="m", parent_session_id="cont")
+    _new_session(db, "cont2", model="m", parent_session_id="cont")
     rebuilt = _agent(session_id="cont2", _session_db=db)
     assert ps.load_persisted(rebuilt) is True and rebuilt._protected_session is True
     # An unrelated session does not.
-    db.create_session(session_id="other", source="cli", model="m")
+    _new_session(db, "other", model="m")
     assert ps.load_persisted(_agent(session_id="other", _session_db=db)) is False
+    db.close()
 
 
 def test_child_inherits_the_flag_and_the_parent_primary():

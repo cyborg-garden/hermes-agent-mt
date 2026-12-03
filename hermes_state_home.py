@@ -17,6 +17,10 @@ def entry_path(store) -> Path:
     entry = getattr(store, 'entry_path', None)
     if isinstance(entry, (str, PurePath)):
         return Path(entry)
+    # A storage interface handle is bound to its profile: the entry sits in the scope's directory.
+    profile_dir = getattr(getattr(store, 'scope', None), 'profile_dir', None)
+    if isinstance(profile_dir, (str, PurePath)):
+        return Path(profile_dir) / 'state.db'
     return Path(store.db_path)
 
 
@@ -32,6 +36,8 @@ def store_dir(store) -> Path:
     home; that stays, read from the entry instead of the file. A handle opened by
     its own path (or a path) keeps the directory exactly as given.
     """
-    if not isinstance(store, (str, PurePath)) and isinstance(getattr(store, 'entry_path', None), (str, PurePath)):
+    if not isinstance(store, (str, PurePath)) and (
+            isinstance(getattr(store, 'entry_path', None), (str, PurePath))
+            or isinstance(getattr(getattr(store, 'scope', None), 'profile_dir', None), (str, PurePath))):
         return store_home(store)
     return entry_path(store).parent

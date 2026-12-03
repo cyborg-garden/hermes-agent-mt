@@ -864,7 +864,9 @@ class TestLoadGatewayConfig:
 
 
     def test_thread_require_mention_yaml_does_not_overwrite_env(self, tmp_path, monkeypatch):
-        """Explicit env var should win over config.yaml (env > yaml precedence)."""
+        """A ``.env`` value wins over config.yaml (#109032)."""
+        from hermes_cli import env_loader
+        monkeypatch.setattr(env_loader, "_LOADED_DOTENV_KEYS", {"DISCORD_THREAD_REQUIRE_MENTION"})
         hermes_home = tmp_path / ".hermes"
         hermes_home.mkdir()
         config_path = hermes_home / "config.yaml"
@@ -906,7 +908,9 @@ class TestLoadGatewayConfig:
         assert os.environ.get("SIGNAL_REQUIRE_MENTION") == "true"
 
     def test_signal_require_mention_yaml_does_not_overwrite_env(self, tmp_path, monkeypatch):
-        """Explicit SIGNAL_REQUIRE_MENTION env wins over the top-level shorthand."""
+        """A ``.env`` SIGNAL_REQUIRE_MENTION wins over the top-level shorthand (#109032)."""
+        from hermes_cli import env_loader
+        monkeypatch.setattr(env_loader, "_LOADED_DOTENV_KEYS", {"SIGNAL_REQUIRE_MENTION"})
         hermes_home = tmp_path / ".hermes"
         hermes_home.mkdir()
         config_path = hermes_home / "config.yaml"
@@ -1163,6 +1167,8 @@ class TestLoadGatewayConfig:
         )
 
         monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        from hermes_cli import env_loader
+        monkeypatch.setattr(env_loader, "_LOADED_DOTENV_KEYS", {"TELEGRAM_PROXY"})  # set in .env
         monkeypatch.setenv("TELEGRAM_PROXY", "socks5://from-env:1080")
 
         load_gateway_config()
@@ -1693,6 +1699,8 @@ class TestTopLevelBlockVsAuthoredExtra:
             if key.startswith(platform.upper() + "_"):
                 monkeypatch.delenv(key)
         if operator_env is not None:
+            from hermes_cli import env_loader
+            monkeypatch.setattr(env_loader, "_LOADED_DOTENV_KEYS", {"TELEGRAM_REQUIRE_MENTION"})  # .env
             monkeypatch.setenv("TELEGRAM_REQUIRE_MENTION", operator_env)
         with caplog.at_level(logging.WARNING, logger="gateway.config"):
             data = {}

@@ -72,3 +72,91 @@ SHA = "a" * 40
 def test_entry_fields_are_refused_before_use(entry, bad):
     verdict = fields.source_fields(entry)["BAD"]
     assert verdict.startswith(bad) if bad else verdict == ""
+
+
+# ── fork: on an upstream-sync pull request, entries unchanged from upstream are inherited ──
+
+_ENTRY = "plugin-catalog/inherited.yaml"
+
+
+@pytest.fixture
+def synced(tmp_path, monkeypatch):
+    """A checkout holding one catalog entry, with the commit that stands for the synced upstream release.
+    ``validated`` records each entry the gate actually ran; ``fail`` makes those entries fail."""
+    import subprocess
+    from types import SimpleNamespace
+
+    def git(*args):
+        return subprocess.run(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", *args],
+                              cwd=tmp_path, check=True, capture_output=True, text=True).stdout.strip()
+    git("init", "-q")
+    (tmp_path / "plugin-catalog").mkdir()
+    (tmp_path / _ENTRY).write_text("repo: https://fixture.invalid/p\nsha: " + "a" * 40 + "\n", encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-qm", "upstream release")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CHANGED_FILES", _ENTRY)
+    monkeypatch.setenv("IS_UPSTREAM_SYNC", "true")
+    monkeypatch.setenv("SYNC_UPSTREAM_COMMIT", git("rev-parse", "HEAD"))
+    state = SimpleNamespace(root=tmp_path, validated=[], fail=False)
+
+    def validate_entry(entry, workroot):
+        state.validated.append(entry)
+        if state.fail:
+            raise gate.EntryRejected("hermes plugins validate failed")
+    monkeypatch.setattr(gate, "validate_entry", validate_entry)
+    return state
+
+
+def test_sync_pr_does_not_revalidate_an_entry_unchanged_from_upstream_and_lists_it(synced, capsys):
+    synced.fail = True  # it would fail if it ran
+    assert gate.main([]) == 0
+    out = capsys.readouterr().out
+    assert synced.validated == []
+    assert "not re-validated: 1 entry" in out and f"  - {_ENTRY}" in out
+    assert "INHERITED: 1 entry" in out and "::error" not in out
+
+
+def test_sync_pr_validates_an_entry_the_fork_edited(synced, capsys):
+    (synced.root / _ENTRY).write_text((synced.root / _ENTRY).read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    synced.fail = True
+    assert gate.main([]) == 1
+    out = capsys.readouterr().out
+    assert synced.validated == [_ENTRY]
+    assert f"::error file={_ENTRY}::" in out and "INHERITED" not in out
+
+
+def test_sync_pr_validates_an_entry_the_fork_added_beside_inherited_ones(synced, monkeypatch, capsys):
+    added = "plugin-catalog/ours.yaml"
+    (synced.root / added).write_text("repo: https://fixture.invalid/ours\n", encoding="utf-8")
+    monkeypatch.setenv("CHANGED_FILES", f"{_ENTRY}\n{added}")
+    assert gate.main([]) == 0
+    out = capsys.readouterr().out
+    assert synced.validated == [added]
+    assert f"✅ PASS: {added}" in out and "INHERITED: 1 entry" in out
+    synced.validated.clear()
+    synced.fail = True
+    assert gate.main([]) == 1 and synced.validated == [added]
+
+
+def test_a_symlinked_entry_is_never_inherited(synced):
+    target = synced.root / "plugin-catalog" / "real.yaml"
+    (synced.root / _ENTRY).rename(target)
+    (synced.root / _ENTRY).symlink_to(target)
+    assert gate.main([]) == 0  # the stub passes it; what matters is that the gate ran on it
+    assert synced.validated == [_ENTRY]
+
+
+@pytest.mark.parametrize("env", [
+    {"IS_UPSTREAM_SYNC": "false"},
+    {"IS_UPSTREAM_SYNC": ""},
+    {"SYNC_UPSTREAM_COMMIT": ""},
+    {"SYNC_UPSTREAM_COMMIT": "main"},
+])
+def test_every_entry_is_validated_outside_a_sync_pr_with_a_named_upstream_commit(synced, monkeypatch, capsys, env):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    synced.fail = True
+    assert gate.main([]) == 1
+    assert synced.validated == [_ENTRY]
+    assert "INHERITED" not in capsys.readouterr().out

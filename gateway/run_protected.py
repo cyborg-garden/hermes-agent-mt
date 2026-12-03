@@ -3,6 +3,7 @@ protected text, and keeping their replies from making the gateway fetch a URL th
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 from typing import Any
@@ -12,20 +13,23 @@ logger = logging.getLogger("gateway.run")
 
 async def session_is_protected(runner: Any, session_id: Any) -> bool:
     """Whether a session holds protected text: the in-process registry, else its record,
-    read off the loop (AsyncSessionDB offloads the read; a plain stub answers directly).
+    read off the loop (the storage interface handle reads in a thread; a stub answers directly).
     Fails closed."""
     if not isinstance(session_id, str) or not session_id:
         return False
     from agent import protected_session as _ps
     if _ps.session_id_is_protected(session_id):
         return True
-    db = getattr(runner, "_session_db", None)
-    if db is None or not hasattr(db, "session_is_protected"):
-        return False
     try:
-        answer = db.session_is_protected(session_id)
-        if inspect.isawaitable(answer):
-            answer = await answer
+        db = getattr(runner, "_session_db", None)
+        if not _ps.store_keeps_flag(db):
+            return False
+        if callable(getattr(db, "session_is_protected", None)):
+            answer = db.session_is_protected(session_id)
+            if inspect.isawaitable(answer):
+                answer = await answer
+        else:  # the storage interface handle reads SQLite: off the loop
+            answer = await asyncio.to_thread(_ps.store_is_protected, db, session_id)
         return answer is True
     except Exception:  # health: allow BLE001 -- fail closed: an unreadable record counts as protected
         logger.debug("protected-flag read failed; treating the session as protected", exc_info=True)

@@ -35,7 +35,9 @@ def _make_signal_adapter(monkeypatch, account="+15551234567", **extra):
         "account": account,
         **extra,
     }
-    return SignalAdapter(config)
+    adapter = SignalAdapter(config)
+    adapter.set_authorization_check(lambda *args, **kwargs: True)  # the runner wires one at startup
+    return adapter
 
 
 def _stub_rpc(return_value):
@@ -1304,7 +1306,7 @@ class TestSignalGroupV2Routing:
     def _base_envelope(self, data_message: dict) -> dict:
         return {
             "envelope": {
-                "sourceNumber": "+15559998888",
+                "sourceNumber": "+10000000001",
                 "sourceUuid": "uuid-sender",
                 "sourceName": "Alice",
                 "timestamp": 1700000000000,
@@ -1393,7 +1395,7 @@ class TestSignalGroupV2Routing:
 
         assert len(captured) == 1
         assert captured[0].source.chat_type == "dm"
-        assert captured[0].source.chat_id == "+15559998888"
+        assert captured[0].source.chat_id == "+10000000001"
 
     @pytest.mark.asyncio
     async def test_group_v2_respects_allowlist(self, monkeypatch):
@@ -1537,14 +1539,14 @@ class TestReactionAllowlistUuidMatch:
 
     def test_resolved_uuid_set_enables_reaction(self, monkeypatch):
         adapter = _make_signal_adapter(monkeypatch)
-        adapter.dm_allow_from = {"+15551112222"}
+        adapter.dm_allow_from = {"+10000000000"}
         adapter.dm_allow_from_uuids = {"uuid-resolved"}
         ev = self._event("+15550001111", user_id_alt="uuid-resolved")
         assert adapter._reactions_enabled(ev) is True
 
     def test_unlisted_sender_denied(self, monkeypatch):
         adapter = _make_signal_adapter(monkeypatch)
-        adapter.dm_allow_from = {"+15551112222"}
+        adapter.dm_allow_from = {"+10000000000"}
         ev = self._event("+15550001111", user_id_alt="uuid-unlisted")
         assert adapter._reactions_enabled(ev) is False
 
@@ -1750,3 +1752,63 @@ class TestRecentSentTimestampRing:
         adapter._track_sent_timestamp({"timestamp": 3})
         # Both 1 and 2 should be evicted on TTL, only 3 remains
         assert list(adapter._recent_sent_timestamps.keys()) == [3]
+
+
+class TestSignalPreAuthReaction:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("authorized, reactions", [(False, []), (True, ["👀"])])
+    async def test_open_allowlist_defers_reaction_to_gateway_authorization(
+            self, monkeypatch, authorized, reactions):
+        """SIGNAL_ALLOWED_USERS unset ("*"): the gateway check decides, so a stranger gets no reaction."""
+        monkeypatch.delenv("SIGNAL_ALLOWED_USERS", raising=False)
+        monkeypatch.delenv("SIGNAL_REACTIONS", raising=False)
+        from gateway.platforms.event import MessageEvent, MessageType
+        adapter = _make_signal_adapter(monkeypatch)
+        adapter.set_authorization_check(lambda user_id, chat_type, chat_id, **_: authorized)
+        sent = []
+
+        async def fake_send_reaction(chat_id, emoji, target_author, target_timestamp):
+            sent.append(emoji)
+            return True
+
+        monkeypatch.setattr(adapter, "send_reaction", fake_send_reaction)
+        source = adapter.build_source(chat_id="+15559999999", chat_type="dm", user_id="+15559999999")
+        event = MessageEvent(text="hi", message_type=MessageType.TEXT, source=source,
+                             raw_message={"sender": "+15559999999", "timestamp_ms": 1700000000000})
+
+        await adapter.on_processing_start(event)
+
+        assert sent == reactions
+
+    @pytest.mark.asyncio
+    async def test_eyes_are_cleared_when_the_verdict_turns_during_the_turn(self, monkeypatch):
+        """The message that trips a bot's loop-guard budget passes the check at start and fails it at
+        completion: the 👀 already sent is removed, and the refused sender gets no ✅."""
+        monkeypatch.delenv("SIGNAL_ALLOWED_USERS", raising=False)
+        monkeypatch.delenv("SIGNAL_REACTIONS", raising=False)
+        from gateway.platforms.base import ProcessingOutcome
+        from gateway.platforms.event import MessageEvent, MessageType
+        adapter = _make_signal_adapter(monkeypatch)
+        verdict = {"ok": True}
+        adapter.set_authorization_check(lambda user_id, chat_type, chat_id, **_: verdict["ok"])
+        calls = []
+
+        async def fake_send_reaction(chat_id, emoji, target_author, target_timestamp):
+            calls.append(emoji)
+            return True
+
+        async def fake_remove_reaction(chat_id, target_author, target_timestamp):
+            calls.append("remove")
+            return True
+
+        monkeypatch.setattr(adapter, "send_reaction", fake_send_reaction)
+        monkeypatch.setattr(adapter, "remove_reaction", fake_remove_reaction)
+        source = adapter.build_source(chat_id="+15559999999", chat_type="dm", user_id="+15559999999")
+        event = MessageEvent(text="hi", message_type=MessageType.TEXT, source=source,
+                             raw_message={"sender": "+15559999999", "timestamp_ms": 1700000000000})
+
+        await adapter.on_processing_start(event)
+        verdict["ok"] = False
+        await adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS)
+
+        assert calls == ["👀", "remove"]

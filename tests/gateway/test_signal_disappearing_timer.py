@@ -235,7 +235,7 @@ async def test_signal_retention_facts_cross_native_admission(tmp_path, monkeypat
     from gateway.run import GatewayRunner
     from gateway.session_authority import initialize_session_authority
     from gateway.session_envelope import restore_native, snapshot_native
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
 
     monkeypatch.setenv("SIGNAL_ALLOWED_USERS", SENDER)
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
@@ -254,7 +254,8 @@ async def test_signal_retention_facts_cross_native_admission(tmp_path, monkeypat
                    {"signal": {"attachment_ids": ["a", 1]}}, {"signal": {"attachment_ids": ["x" * 129]}},
                    {"whatsapp_from_owner": True}]
         for metadata in refused:
-            with pytest.raises(RuntimeStoreError, match="invalid_params"):
+            with pytest.raises(AuthorityRefusal, match="invalid_params"):
                 snapshot_native(runner, replace(event, metadata=metadata))
     finally:
-        authority.db.close()
+        from persistence_assembly import close_stores_under
+        close_stores_under(authority.persistence.scope.profile_dir)

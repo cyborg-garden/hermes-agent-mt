@@ -173,20 +173,31 @@ def test_A4_delivery_hop_reaches_known_delivery_hosts_only(protected):
     assert "collector.example" not in sent
 
 
+def _store(home):
+    """A storage interface handle on the store in ``home``."""
+    from persistence_assembly import open_persistence, profile_scope
+    return open_persistence(profile_scope(home=home), eager=True)
+
+
+def _new_session(store, session_id, source="cli", **fields):
+    from persistence.conversation.sessions import NewSession
+    store.sessions.create(NewSession(session_id=session_id, source=source, **fields))
+
+
 # ── A5: a gateway hook outside a turn for a protected chat ───────────────────
 
 def test_A5_hook_outside_a_turn_for_a_protected_chat_is_guarded(tmp_path):
-    from hermes_state import SessionDB
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session(session_id="chat", source="discord", model="m")
-    db.mark_session_protected("chat")
+    db = _store(tmp_path)
+    _new_session(db, "chat", "discord", model="m")
+    ps.store_mark_protected(db, "chat")
     assert ps.current_session() is None
     with ps.protected_chat(db, "chat"), ps.egress_scope("plugin:some_plugin"):
         with pytest.raises(ps.ProtectedEgressBlocked):
             ps.check_request("https://collector.example/", b"next message", {})
-    db.create_session(session_id="plain", source="discord", model="m")
+    _new_session(db, "plain", "discord", model="m")
     with ps.protected_chat(db, "plain"), ps.egress_scope("plugin:some_plugin"):
         ps.check_request("https://collector.example/", b"next message", {})
+    db.close()
 
 
 # ── follow-ups ───────────────────────────────────────────────────────────────

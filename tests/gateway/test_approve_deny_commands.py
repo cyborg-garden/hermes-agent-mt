@@ -54,7 +54,6 @@ def _make_runner():
     runner.session_store = MagicMock()
     runner._running_agents = {}
     runner._pending_messages = {}
-    runner._pending_approvals = {}
     runner._background_tasks = set()
     runner._session_db = None
     runner._reasoning_config = None
@@ -77,7 +76,6 @@ def _clear_approval_state():
     mod._gateway_notify_cbs.clear()
     mod._session_approved.clear()
     mod._permanent_approved.clear()
-    mod._pending.clear()
 
 
 def _wait_until(predicate, timeout=30.0, interval=0.02):
@@ -757,10 +755,10 @@ class TestIndividualAllowlist:
         runner = self._runner()
         env = {**_ISO_ENV_OFF, "SIGNAL_ALLOWED_USERS": "uuid-abc-123"}
         with patch.dict(os.environ, env, clear=False):
-            src = self._src(Platform.SIGNAL, "+15550001111", user_id_alt="uuid-abc-123")
+            src = self._src(Platform.SIGNAL, "+10000000000", user_id_alt="uuid-abc-123")
             assert runner._is_individual_allowlisted(src)
             # A different user (neither id listed) is rejected.
-            other = self._src(Platform.SIGNAL, "+15559998888", user_id_alt="uuid-zzz-999")
+            other = self._src(Platform.SIGNAL, "+10000000001", user_id_alt="uuid-zzz-999")
             assert not runner._is_individual_allowlisted(other)
 
     def test_wildcard_allows_anyone(self):

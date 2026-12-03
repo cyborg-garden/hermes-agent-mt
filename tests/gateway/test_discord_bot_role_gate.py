@@ -774,7 +774,7 @@ async def test_bot_text_does_not_merge_into_human_photo(mode):
     await runner._handle_active_session_busy_message(bot, sk)
     head = adapter._pending_messages[sk]
     assert head is human and "delete repo" not in (head.text or "")
-    assert runner._queued_events[sk] == [bot]  # its own later turn
+    assert runner._overflow_queue(sk) == [bot]  # its own later turn
 
 
 def test_single_slot_merge_never_crosses_bot_and_human():

@@ -254,3 +254,26 @@ def test_protected_parent_without_a_named_primary_spawns_no_child(tmp_path, monk
     out, built, _ = _spawn_from(tmp_path, monkeypatch, parent,
                                 [{"goal": "Summarise the context.", "context": _BODY}], {})
     assert built == [] and "error" in out
+
+
+@pytest.mark.parametrize("parent_state, asked", [
+    ({"_routing_escalation_target": {"model": "big", "provider": "prov"}}, {"model": "big", "provider": "prov"}),
+    ({"_fallback_chain": [{"model": "big", "provider": "prov"}]}, {"model": "big", "provider": "prov"}),
+])
+def test_cheap_routed_parent_resolves_its_primary_for_an_unpinned_child(monkeypatch, parent_state, asked):
+    """A cheap-routed parent's child with no pinned model takes the parent's primary, resolved
+    through the delegation config. Both branches call the resolver in its owning module."""
+    from types import SimpleNamespace
+
+    from tools import delegate_tool, delegate_tool_config
+
+    seen = []
+
+    def resolve(cfg, parent):
+        seen.append(cfg)
+        return {"model": cfg["model"], "provider": cfg["provider"]}
+    monkeypatch.setattr(delegate_tool_config, "_resolve_delegation_credentials", resolve)
+    parent = SimpleNamespace(model="cheap", _routing_protected_watch=True, _routing_primary_model="big",
+                             **parent_state)
+    creds = delegate_tool._primary_creds_for_routed_parent({"model": None}, parent)
+    assert seen == [asked] and creds["model"] == "big"

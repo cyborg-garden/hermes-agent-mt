@@ -19,12 +19,20 @@ Entries arrive in the environment, not on stdin, and every child runs with stdin
 ``hermes plugins validate`` executes plugin-declared install code that could otherwise read stdin
 and silently drain the remaining entry list. Run it with ``python3 -I``: cwd is the PR tree.
 
-Exit 0 = every entry passed, 1 = at least one failed (one ``::error file=<entry>::`` line each).
+Fork: on an upstream-sync pull request (``IS_UPSTREAM_SYNC=true`` with ``SYNC_UPSTREAM_COMMIT`` naming
+the synced upstream commit, both set by the workflow from the ``upstream-sync-auto`` label), an entry
+whose file is byte-identical to upstream's at that commit is inherited: upstream admitted it at its own
+review, and a sync carries over a thousand of them. Inherited entries are not cloned or validated again;
+they are counted and listed. An entry the fork added, or edited by a single byte, runs every gate. Any
+other pull request validates every changed entry, as before.
+
+Exit 0 = every validated entry passed, 1 = at least one failed (one ``::error file=<entry>::`` line each).
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -68,6 +76,11 @@ def _file_fetches_github(path: str) -> bool:
 _SELF_UPDATE_WRITE = (r"writeTextFile|renamePath|writeFile\(|writeFileSync|renameSync|copyFileSync"
                       r"|cpSync|createWriteStream")
 _SCRIPT_GLOBS = ("*.js", "*.mjs", "*.cjs", "*.ts", "*.jsx", "*.tsx", "*.mts", "*.cts")
+# Maintainer-reviewed exceptions to the self-updater gate: a file that downloads a THIRD-PARTY tool
+# pinned by checksum (not the plugin's own code) and unpacks it into its cache. Keyed by repo +
+# pinned sha + path + the file's sha256, so a re-pin or any edit to the file is gated again. It
+# lives under scripts/ci/, which an entry PR may not touch (catalog_changed_entries.py).
+_SELF_UPDATER_ALLOWLIST = Path(__file__).resolve().with_name("catalog_self_updater_allowlist.json")
 # 600s: listed repos reach >1 GB (hermes-jackal-verified 1.43 GB, hindsight 741 MB); 120s would
 # false-fail a re-pin on a slow runner.
 _CLONE_SECONDS = 600
@@ -199,7 +212,18 @@ def _check_payloads(plugin_dir: str) -> None:
         raise EntryRejected(f"unscannable executable payload (README rule 17): {found}")
 
 
-def _check_self_updater(plugin_dir: str) -> None:
+def _allowlisted(path: str, plugin_dir: str, repo: str, sha: str) -> bool:
+    rel = os.path.relpath(path, plugin_dir)
+    try:
+        digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return False
+    return any(row.get("repo") == repo and row.get("sha") == sha and row.get("path") == rel
+               and row.get("sha256") == digest
+               for row in json.loads(_SELF_UPDATER_ALLOWLIST.read_text(encoding="utf-8-sig")))
+
+
+def _check_self_updater(plugin_dir: str, repo: str = "", sha: str = "") -> None:
     # SELF-UPDATER GATE (README rule 3): the pin is the only update path. A desktop bundle that
     # both fetches from GitHub AND writes/renames plugin files is a self-updater; either half
     # alone is fine (a plugin may read the API, or manage its own data files). NUL-delimited
@@ -218,7 +242,9 @@ def _check_self_updater(plugin_dir: str) -> None:
     writers = subprocess.run(["xargs", "-r0", "grep", "-lZE", _SELF_UPDATE_WRITE],
                              input=real, stdout=subprocess.PIPE, check=False,
                              timeout=_VALIDATE_SECONDS).stdout
-    found = _substituted(writers).replace("\n", " ")
+    flagged = [p for p in writers.split(b"\0")
+               if p and not _allowlisted(os.fsdecode(p), plugin_dir, repo, sha)]
+    found = _substituted(b"\0".join(flagged)).replace("\n", " ")
     if found:
         raise EntryRejected("self-updating code in catalog build (fetches GitHub AND writes "
                             f"plugin files): {found}")
@@ -249,9 +275,33 @@ def validate_entry(entry: str, workroot: str) -> None:
     validate = ["hermes", "plugins", "validate", "--install-deps", plugin_dir]
     if _run(validate, timeout=_VALIDATE_SECONDS).returncode != 0:
         raise EntryRejected("hermes plugins validate failed")
-    _check_self_updater(plugin_dir)
+    _check_self_updater(plugin_dir, repo, sha)
     _check_attested(fields["ATTESTED"], plugin_dir, repo, sha)
     _check_payloads(plugin_dir)
+
+
+_COMMIT_ID = re.compile(r"[0-9a-f]{40}")
+
+
+def synced_upstream_commit() -> str:
+    """The upstream commit an upstream-sync pull request merges, or "" when this is not one."""
+    commit = os.environ.get("SYNC_UPSTREAM_COMMIT", "")
+    if os.environ.get("IS_UPSTREAM_SYNC") != "true" or not _COMMIT_ID.fullmatch(commit):
+        return ""
+    return commit
+
+
+def identical_to_upstream(entry: str, commit: str) -> bool:
+    """Whether the entry file's bytes are exactly upstream's at ``commit``. A symlink, a file upstream
+    does not have there, or one the fork edited by a single byte is not."""
+    if not commit or os.path.islink(entry) or not os.path.isfile(entry):
+        return False
+    blob = _run(["git", "cat-file", "blob", f"{commit}:{entry}"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        return blob.returncode == 0 and blob.stdout == Path(entry).read_bytes()
+    except OSError:
+        return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -259,8 +309,13 @@ def main(argv: list[str] | None = None) -> int:
     # Line-buffered so log lines interleave with the children's output in order.
     sys.stdout.reconfigure(line_buffering=True, errors="surrogateescape")  # type: ignore[attr-defined]
     failed = False
+    inherited: list[str] = []
+    upstream = synced_upstream_commit()
     workroot = os.path.realpath(tempfile.mkdtemp(prefix="tmp."))
     for entry in filter(None, os.environ["CHANGED_FILES"].split("\n")):
+        if identical_to_upstream(entry, upstream):
+            inherited.append(entry)
+            continue
         print(f"::group::validate {entry}")
         try:
             validate_entry(entry, workroot)
@@ -271,6 +326,13 @@ def main(argv: list[str] | None = None) -> int:
         print("::endgroup::")
     shutil.rmtree(workroot)
 
+    if inherited:
+        print(f"::group::inherited from upstream {upstream}, not re-validated: {len(inherited)} entry(ies)")
+        for entry in inherited:
+            print(f"  - {entry}")
+        print("::endgroup::")
+        print(f"ℹ INHERITED: {len(inherited)} entry(ies) byte-identical to upstream {upstream} were not "
+              "re-validated (listed above)")
     if failed:
         print("❌ FAIL: one or more catalog entries failed pinned-source validation")
         return 1
