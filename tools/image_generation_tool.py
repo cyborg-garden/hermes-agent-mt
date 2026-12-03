@@ -1659,10 +1659,16 @@ def _strip_image_metadata(data: bytes, mime: str) -> tuple[bytes, str]:
     try:
         img = Image.open(io.BytesIO(data))
         icc = img.info.get("icc_profile")
-        if mime == "image/jpeg" and img.getexif().get(0x0112, 1) in (1, None):
-            stripped = _strip_jpeg_metadata_segments(data)
+    except Exception:  # noqa: BLE001 - undecodable: send as-is, FAL will refuse it
+        return data, mime
+    if mime == "image/jpeg" and img.getexif().get(0x0112, 1) in (1, None):
+        stripped = _strip_jpeg_metadata_segments(data)
+        try:
             Image.open(io.BytesIO(stripped)).load()  # never send a broken file
             return stripped, mime
+        except Exception:  # noqa: BLE001 - fall through to a clean re-encode
+            logger.debug("lossless JPEG strip did not decode; re-encoding")
+    try:
         fmt = {"image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WEBP"}.get(mime)
         if fmt is None:
             return data, mime
@@ -1677,7 +1683,7 @@ def _strip_image_metadata(data: bytes, mime: str) -> tuple[bytes, str]:
         return buf.getvalue(), mime
     except Exception:  # noqa: BLE001 - never block generation on metadata stripping
         logger.debug("metadata strip skipped for %s source", mime, exc_info=True)
-        return (_strip_jpeg_metadata_segments(data), mime) if mime == "image/jpeg" else (data, mime)
+        return data, mime
 
 
 def _shrink_source_image(data: bytes, src: str) -> tuple[bytes, str]:

@@ -252,6 +252,25 @@ class TestFalRouting:
             assert not out.getexif()
             assert out.info.get("icc_profile") == b"fake-icc"
 
+    def test_broken_lossless_strip_falls_back_to_a_clean_reencode(self, monkeypatch):
+        import io
+
+        Image = pytest.importorskip("PIL.Image")
+        import tools.image_generation_tool as image_tool
+
+        exif = Image.Exif()
+        exif[0x010F] = "SomeCameraMaker"
+        buf = io.BytesIO()
+        Image.new("RGB", (40, 20), "blue").save(buf, format="JPEG", exif=exif)
+        data = buf.getvalue()
+        monkeypatch.setattr(image_tool, "_strip_jpeg_metadata_segments", lambda d: d[: len(d) // 2])
+
+        out, mime = image_tool._strip_image_metadata(data, "image/jpeg")
+        img = Image.open(io.BytesIO(out))
+        img.load()
+        assert img.size == (40, 20)
+        assert b"SomeCameraMaker" not in out
+
     def test_references_past_the_model_cap_are_never_read(self, cfg_home, monkeypatch):
         import tools.image_generation_tool as image_tool
 
