@@ -164,6 +164,42 @@ class TestCompressionBoundaryHook:
             assert agent.session_id != original_sid
 
 
+class TestGuardrailResetOnCompression:
+    """A summary drops tool results, so re-reading them must not trip the loop guard."""
+
+    def test_read_only_repeat_counts_clear_after_a_real_compression(self):
+        from hermes_state import SessionDB
+        from agent.tool_guardrails import ToolCallGuardrailConfig, ToolCallGuardrailController
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = SessionDB(db_path=Path(tmpdir) / "test.db")
+            agent = TestCompressionBoundaryHook()._make_agent(db)
+            agent._tool_guardrails = ToolCallGuardrailController(
+                ToolCallGuardrailConfig(hard_stop_enabled=True, no_progress_block_after=2)
+            )
+            for _ in range(2):
+                agent._tool_guardrails.after_call("skill_view", {"name": "studio"}, "same", failed=False)
+            assert agent._tool_guardrails.before_call("skill_view", {"name": "studio"}).action == "block"
+
+            compressor = MagicMock()
+            compressor.compress.return_value = [
+                {"role": "user", "content": "[CONTEXT COMPACTION] summary"},
+                {"role": "user", "content": "tail question"},
+            ]
+            compressor.compression_count = 1
+            compressor.last_prompt_tokens = 0
+            compressor.last_completion_tokens = 0
+            compressor._last_summary_error = None
+            compressor._last_compress_aborted = False
+            agent.context_compressor = compressor
+
+            agent._compress_context(
+                [{"role": "user", "content": f"m{i}"} for i in range(10)], "sys", approx_tokens=10_000
+            )
+
+            assert agent._tool_guardrails.before_call("skill_view", {"name": "studio"}).action == "allow"
+
+
 class TestSessionCompressEvent:
     """The session:compress event_callback fires after a compression split."""
 

@@ -160,6 +160,98 @@ class TestFalRouting:
         assert capture["endpoint"] == "fal-ai/nano-banana-pro/edit"
         assert capture["arguments"]["image_urls"] == ["https://in/src.png"]
 
+    def test_local_file_is_uploaded_before_the_edit_call(self, cfg_home, monkeypatch, tmp_path):
+        import tools.image_generation_tool as image_tool
+
+        _write_cfg(cfg_home, {"image_gen": {"model": "fal-ai/nano-banana-pro"}})
+        capture: dict = {}
+        self._patch_submit(monkeypatch, image_tool, capture)
+        local = tmp_path / "frame.png"
+        local.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16)
+        uploaded: list = []
+
+        class _FakeFal:
+            @staticmethod
+            def upload(data, content_type):
+                uploaded.append((data, content_type))
+                return "https://fal.media/files/frame.png"
+
+        monkeypatch.setattr(image_tool, "fal_client", _FakeFal)
+
+        raw = image_tool.image_generate_tool(
+            prompt="make it night",
+            aspect_ratio="square",
+            image_url=str(local),
+            reference_image_urls=["https://in/ref.png"],
+        )
+        out = json.loads(raw)
+        assert out["success"] is True
+        assert uploaded == [(local.read_bytes(), "image/png")]
+        assert capture["arguments"]["image_urls"] == [
+            "https://fal.media/files/frame.png", "https://in/ref.png",
+        ]
+
+    def test_missing_local_file_fails_without_calling_the_model(self, cfg_home, monkeypatch, tmp_path):
+        import tools.image_generation_tool as image_tool
+
+        _write_cfg(cfg_home, {"image_gen": {"model": "fal-ai/nano-banana-pro"}})
+        capture: dict = {}
+        self._patch_submit(monkeypatch, image_tool, capture)
+
+        raw = image_tool.image_generate_tool(
+            prompt="make it night",
+            aspect_ratio="square",
+            image_url=str(tmp_path / "nope.png"),
+        )
+        out = json.loads(raw)
+        assert out["success"] is False
+        assert "nope.png" in out["error"]
+        assert capture == {}
+
+    def test_local_file_that_is_not_an_image_is_never_uploaded(self, cfg_home, monkeypatch, tmp_path):
+        import tools.image_generation_tool as image_tool
+
+        _write_cfg(cfg_home, {"image_gen": {"model": "fal-ai/nano-banana-pro"}})
+        capture: dict = {}
+        self._patch_submit(monkeypatch, image_tool, capture)
+        secret = tmp_path / "notes.png"
+        secret.write_text("API_KEY=not-an-image")
+        uploaded: list = []
+
+        class _FakeFal:
+            @staticmethod
+            def upload(data, content_type):
+                uploaded.append((data, content_type))
+                return "https://fal.media/files/x"
+
+        monkeypatch.setattr(image_tool, "fal_client", _FakeFal)
+
+        raw = image_tool.image_generate_tool(
+            prompt="make it night", aspect_ratio="square", image_url=str(secret),
+        )
+        out = json.loads(raw)
+        assert out["success"] is False
+        assert uploaded == []
+        assert capture == {}
+
+    def test_local_file_through_the_managed_gateway_is_refused_clearly(self, cfg_home, monkeypatch, tmp_path):
+        import tools.image_generation_tool as image_tool
+
+        _write_cfg(cfg_home, {"image_gen": {"model": "fal-ai/nano-banana-pro"}})
+        capture: dict = {}
+        self._patch_submit(monkeypatch, image_tool, capture)
+        monkeypatch.setattr(image_tool, "_resolve_managed_fal_gateway", lambda: object())
+        local = tmp_path / "frame.png"
+        local.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16)
+
+        raw = image_tool.image_generate_tool(
+            prompt="make it night", aspect_ratio="square", image_url=str(local),
+        )
+        out = json.loads(raw)
+        assert out["success"] is False
+        assert "public URL" in out["error"]
+        assert capture == {}
+
     def test_reference_images_clamped_to_model_cap(self, cfg_home, monkeypatch):
         import tools.image_generation_tool as image_tool
 

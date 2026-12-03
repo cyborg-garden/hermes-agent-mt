@@ -481,6 +481,42 @@ def _get_managed_fal_client(managed_gateway):
         return _managed_fal_client
 
 
+_REMOTE_IMAGE_PREFIXES = ("http://", "https://", "data:")
+
+
+def _upload_local_source_images(source_images: list, task_id: Optional[str] = None) -> list:
+    """Replace local file paths with FAL-hosted URLs; pass URLs through.
+
+    FAL edit endpoints fetch every entry of ``image_urls`` over the network,
+    so a path such as ``/opt/data/work/frame.png`` fails there with
+    ``file_download_error``. The tool schema promises that local paths work.
+
+    The file is read through ``tools.image_source``, the same resolver the
+    vision tool uses: sandbox confinement, the shared credential-read guard,
+    the ingest size cap and the image signature check all apply.
+    """
+    resolved: list = []
+    for src in source_images:
+        if src.lower().startswith(_REMOTE_IMAGE_PREFIXES):
+            resolved.append(src)
+            continue
+        if _resolve_managed_fal_gateway() is not None:
+            raise ValueError(
+                f"Local source image '{src}' cannot be sent through the managed "
+                "image gateway. Pass a public URL instead."
+            )
+        from model_tools import _run_async
+        from tools.image_source import ImageResolutionError, ResolveContext, resolve_image_source
+
+        try:
+            image = _run_async(resolve_image_source(src, ResolveContext(task_id=task_id)))
+        except ImageResolutionError as exc:
+            raise ValueError(f"Cannot use source image '{src}': {exc}") from exc
+        _load_fal_client()
+        resolved.append(fal_client.upload(image.data, image.mime))
+    return resolved
+
+
 def _submit_fal_request(model: str, arguments: Dict[str, Any]):
     """Submit a FAL request using direct credentials or the managed queue gateway."""
     # Trigger the lazy import on first call. Idempotent.
@@ -845,6 +881,7 @@ def image_generate_tool(
     seed: Optional[int] = None,
     image_url: Optional[str] = None,
     reference_image_urls: Optional[list] = None,
+    task_id: Optional[str] = None,
 ) -> str:
     """Generate an image from a text prompt, or edit a source image, via FAL.
 
@@ -937,6 +974,7 @@ def image_generate_tool(
             # Clamp reference count to the model's declared cap.
             max_refs = int(meta.get("max_reference_images") or 1)
             clamped_sources = source_images[:max_refs] if max_refs > 0 else source_images
+            clamped_sources = _upload_local_source_images(clamped_sources, task_id)
             arguments = _build_fal_edit_payload(
                 model_id, prompt, clamped_sources, aspect_lc,
                 seed=seed, overrides=overrides,
@@ -1536,6 +1574,7 @@ def _handle_image_generate(args, **kw):
         aspect_ratio=aspect_ratio,
         image_url=image_url,
         reference_image_urls=reference_image_urls,
+        task_id=task_id,
     )
     return _postprocess_image_generate_result(raw, task_id=task_id)
 
