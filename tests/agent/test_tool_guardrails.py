@@ -354,3 +354,29 @@ def test_after_call_survives_lone_surrogates_in_result_and_args():
     controller.after_call("web_search", {"query": dirty}, '{"error":"\ud835 boom"}', failed=True)
     controller.after_call("web_search", {"query": dirty}, '{"error":"\ud835 boom"}', failed=True)
     assert controller.before_call("web_search", {"query": dirty}).action == "block"
+
+
+def test_reset_for_compaction_allows_rereading_what_the_summary_dropped():
+    controller = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(hard_stop_enabled=True, exact_failure_block_after=2, no_progress_block_after=2)
+    )
+    controller.after_call("skill_view", {"name": "studio"}, "same", failed=False)
+    controller.after_call("skill_view", {"name": "studio"}, "same", failed=False)
+    assert controller.before_call("skill_view", {"name": "studio"}).action == "block"
+
+    controller.reset_for_compaction()
+
+    assert controller.halt_decision is None
+    assert controller.before_call("skill_view", {"name": "studio"}).action == "allow"
+
+
+def test_reset_for_compaction_keeps_failure_streaks():
+    controller = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(hard_stop_enabled=True, exact_failure_block_after=2, no_progress_block_after=2)
+    )
+    controller.after_call("web_search", {"query": "same"}, '{"error":"boom"}', failed=True)
+    controller.after_call("web_search", {"query": "same"}, '{"error":"boom"}', failed=True)
+
+    controller.reset_for_compaction()
+
+    assert controller.before_call("web_search", {"query": "same"}).action == "block"

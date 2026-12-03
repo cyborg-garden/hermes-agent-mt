@@ -481,6 +481,55 @@ def _get_managed_fal_client(managed_gateway):
         return _managed_fal_client
 
 
+_REMOTE_IMAGE_PREFIXES = ("http://", "https://", "data:")
+
+
+def _is_image_file(path: str) -> bool:
+    """True when the file starts with a PNG, JPEG, WebP or GIF signature.
+
+    Uploading is the one place this tool sends a local file off the machine,
+    so it only sends real images, whatever the file is named.
+    """
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(12)
+    except OSError:
+        return False
+    return (
+        head.startswith(b"\x89PNG\r\n\x1a\n")
+        or head.startswith(b"\xff\xd8\xff")
+        or head[:6] in (b"GIF87a", b"GIF89a")
+        or (head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+    )
+
+
+def _upload_local_source_images(source_images: list) -> list:
+    """Replace local file paths with FAL-hosted URLs; pass URLs through.
+
+    FAL edit endpoints fetch every entry of ``image_urls`` over the network,
+    so a container path such as ``/opt/data/work/frame.png`` fails there with
+    ``file_download_error``. The tool schema promises that local paths work.
+    """
+    resolved: list = []
+    for src in source_images:
+        if src.lower().startswith(_REMOTE_IMAGE_PREFIXES):
+            resolved.append(src)
+            continue
+        path = os.path.expanduser(src[len("file://"):] if src.startswith("file://") else src)
+        if not os.path.isfile(path):
+            raise ValueError(f"Source image not found: {src}")
+        if not _is_image_file(path):
+            raise ValueError(f"Source file is not a PNG, JPEG, WebP or GIF image: {src}")
+        if _resolve_managed_fal_gateway() is not None:
+            raise ValueError(
+                f"Local source image '{src}' cannot be sent through the managed "
+                "image gateway. Pass a public URL instead."
+            )
+        _load_fal_client()
+        resolved.append(fal_client.upload_file(path))
+    return resolved
+
+
 def _submit_fal_request(model: str, arguments: Dict[str, Any]):
     """Submit a FAL request using direct credentials or the managed queue gateway."""
     # Trigger the lazy import on first call. Idempotent.
@@ -937,6 +986,7 @@ def image_generate_tool(
             # Clamp reference count to the model's declared cap.
             max_refs = int(meta.get("max_reference_images") or 1)
             clamped_sources = source_images[:max_refs] if max_refs > 0 else source_images
+            clamped_sources = _upload_local_source_images(clamped_sources)
             arguments = _build_fal_edit_payload(
                 model_id, prompt, clamped_sources, aspect_lc,
                 seed=seed, overrides=overrides,

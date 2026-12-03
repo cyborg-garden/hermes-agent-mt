@@ -236,6 +236,19 @@ class ToolCallGuardrailController:
         self._no_progress: dict[ToolCallSignature, tuple[str, int]] = {}
         self._halt_decision: ToolGuardrailDecision | None = None
 
+    def reset_for_compaction(self) -> None:
+        """Forget read-only repeat counts after the context was summarised.
+
+        A summary drops earlier tool results, so reading the same skill or
+        file again is the correct move, and its result is identical by design.
+        Counting that as a no-progress loop halts healthy long turns. Failure
+        streaks stay: a call that kept failing still fails after a summary.
+        """
+        self._no_progress = {}
+        halt = self._halt_decision
+        if halt is not None and halt.code == "idempotent_no_progress_block":
+            self._halt_decision = None
+
     @property
     def halt_decision(self) -> ToolGuardrailDecision | None:
         return self._halt_decision

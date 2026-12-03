@@ -6027,6 +6027,10 @@ class AIAgent:
         try:
             if isinstance(result, tuple) and result and isinstance(result[0], list):
                 self._session_messages = result[0]
+                # A real summary dropped earlier tool results, so re-reading
+                # them is expected; do not count it as a no-progress loop.
+                if result[0] is not messages:
+                    self._tool_guardrails.reset_for_compaction()
         except Exception:  # pragma: no cover - never break compression
             pass
         return result
