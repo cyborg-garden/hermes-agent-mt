@@ -160,6 +160,45 @@ class TestFalRouting:
         assert capture["endpoint"] == "fal-ai/nano-banana-pro/edit"
         assert capture["arguments"]["image_urls"] == ["https://in/src.png"]
 
+    def test_local_source_path_is_sent_as_data_url(self, cfg_home, monkeypatch):
+        """FAL downloads source images itself, so a path on this machine has to
+        travel as the image bytes, not as the path string."""
+        import base64
+
+        import tools.image_generation_tool as image_tool
+
+        monkeypatch.setenv("TERMINAL_ENV", "local")
+        _write_cfg(cfg_home, {"image_gen": {"model": "fal-ai/nano-banana-pro"}})
+        capture: dict = {}
+        self._patch_submit(monkeypatch, image_tool, capture)
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+        src = cfg_home / "scene.png"
+        src.write_bytes(png)
+
+        raw = image_tool._handle_image_generate(
+            {"prompt": "make it night", "aspect_ratio": "square", "image_url": str(src)},
+        )
+        assert json.loads(raw)["success"] is True
+        sent = capture["arguments"]["image_urls"][0]
+        assert sent.startswith("data:image/png;base64,")
+        assert base64.b64decode(sent.split(",", 1)[1]) == png
+
+    def test_missing_local_source_fails_before_calling_fal(self, cfg_home, monkeypatch):
+        import tools.image_generation_tool as image_tool
+
+        monkeypatch.setenv("TERMINAL_ENV", "local")
+        _write_cfg(cfg_home, {"image_gen": {"model": "fal-ai/nano-banana-pro"}})
+        capture: dict = {}
+        self._patch_submit(monkeypatch, image_tool, capture)
+
+        raw = image_tool._handle_image_generate(
+            {"prompt": "x", "image_url": str(cfg_home / "nope.png")},
+        )
+        out = json.loads(raw)
+        assert out["success"] is False
+        assert out["error_type"] == "source_image_unreadable"
+        assert "endpoint" not in capture
+
     def test_reference_images_clamped_to_model_cap(self, cfg_home, monkeypatch):
         import tools.image_generation_tool as image_tool
 

@@ -1531,6 +1531,25 @@ def _handle_image_generate(args, **kw):
     if krea_routed is not None:
         return _postprocess_image_generate_result(krea_routed, task_id=task_id)
 
+    # FAL downloads every source image itself, so a file path the agent can
+    # read means nothing to it. Inline local sources as data: URLs first.
+    try:
+        image_url = _inline_local_source(image_url, task_id)
+        if isinstance(reference_image_urls, (list, tuple)):
+            reference_image_urls = [
+                _inline_local_source(ref, task_id) for ref in reference_image_urls
+            ]
+    except Exception as exc:  # noqa: BLE001 - surfaced to the model as a tool error
+        return json.dumps({
+            "success": False,
+            "image": None,
+            "error": (
+                f"Could not read the source image: {exc}. Pass a public "
+                f"http(s) URL or the path of an image file this agent can read."
+            ),
+            "error_type": "source_image_unreadable",
+        })
+
     raw = image_generate_tool(
         prompt=prompt,
         aspect_ratio=aspect_ratio,
@@ -1538,6 +1557,28 @@ def _handle_image_generate(args, **kw):
         reference_image_urls=reference_image_urls,
     )
     return _postprocess_image_generate_result(raw, task_id=task_id)
+
+
+def _inline_local_source(src: Any, task_id: str | None) -> Any:
+    """Return ``src`` as a ``data:`` URL when it names a local file.
+
+    URLs, ``data:`` URLs and empty values pass through unchanged. Local paths
+    go through ``tools.image_source``, which applies the same confinement,
+    secret-file guard, size cap and image sniff as the vision tool.
+    """
+    if not isinstance(src, str) or not src.strip():
+        return src
+    s = src.strip()
+    if s.lower().startswith(("http://", "https://", "data:")):
+        return s
+    import base64
+
+    from model_tools import _run_async
+    from tools.image_source import ResolveContext, resolve_image_source
+
+    resolved = _run_async(resolve_image_source(s, ResolveContext(task_id=task_id)))
+    encoded = base64.b64encode(resolved.data).decode("ascii")
+    return f"data:{resolved.mime};base64,{encoded}"
 
 
 # ---------------------------------------------------------------------------

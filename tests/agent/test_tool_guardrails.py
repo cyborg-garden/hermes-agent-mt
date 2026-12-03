@@ -354,3 +354,37 @@ def test_after_call_survives_lone_surrogates_in_result_and_args():
     controller.after_call("web_search", {"query": dirty}, '{"error":"\ud835 boom"}', failed=True)
     controller.after_call("web_search", {"query": dirty}, '{"error":"\ud835 boom"}', failed=True)
     assert controller.before_call("web_search", {"query": dirty}).action == "block"
+
+
+def test_block_refuses_the_call_without_ending_the_turn():
+    controller = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(hard_stop_enabled=True, exact_failure_block_after=2,
+                                same_tool_failure_halt_after=8)
+    )
+    args = {"query": "same"}
+    for _ in range(2):
+        controller.after_call("web_search", args, json.dumps({"error": "boom"}), failed=True)
+
+    blocked = controller.before_call("web_search", args)
+    assert blocked.action == "block"
+    assert not blocked.allows_execution
+    assert not blocked.should_halt
+    assert controller.halt_decision is None
+    assert controller.before_call("web_search", {"query": "other"}).allows_execution
+
+
+def test_repeated_refusals_reach_the_same_tool_halt():
+    controller = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(hard_stop_enabled=True, exact_failure_block_after=2,
+                                same_tool_failure_halt_after=4)
+    )
+    args = {"query": "same"}
+    for _ in range(2):
+        controller.after_call("web_search", args, json.dumps({"error": "boom"}), failed=True)
+
+    assert controller.before_call("web_search", args).action == "block"  # 3rd
+    halt = controller.before_call("web_search", args)  # 4th
+    assert halt.action == "halt"
+    assert halt.code == "same_tool_failure_halt"
+    assert controller.halt_decision is halt
+

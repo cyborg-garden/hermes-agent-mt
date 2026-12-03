@@ -289,15 +289,25 @@ def test_config_enabled_hard_stop_run_conversation_returns_controlled_guardrail_
     ):
         result = agent.run_conversation("search repeatedly")
 
+    # The identical failing call runs only twice; after that it is refused
+    # (the model gets an error and may change course). Refusals count toward
+    # the same-tool limit, so a model that keeps resending it is halted at 8.
     assert mock_hfc.call_count == 2
-    assert result["api_calls"] == 3
+    assert result["api_calls"] == 8
     assert result["api_calls"] < agent.max_iterations
     assert result["turn_exit_reason"] == "guardrail_halt"
     assert "error" not in result
     assert result["completed"] is True
-    assert "stopped retrying" in result["final_response"]
-    assert result["guardrail"]["code"] == "repeated_exact_failure_block"
+    assert "got stuck searching the web" in result["final_response"]
+    assert "Nothing is broken" in result["final_response"]
+    assert "guardrail" not in result["final_response"]
+    assert result["guardrail"]["code"] == "same_tool_failure_halt"
     assert result["guardrail"]["tool_name"] == "web_search"
+    refusals = [
+        m for m in result["messages"]
+        if m.get("role") == "tool" and "repeated_exact_failure_block" in str(m.get("content"))
+    ]
+    assert len(refusals) == 5  # calls 3-7; call 8 is the halt
 
     assistant_tool_calls = [m for m in result["messages"] if m.get("role") == "assistant" and m.get("tool_calls")]
     for assistant_msg in assistant_tool_calls:
@@ -344,7 +354,7 @@ def test_guardrail_halt_emits_final_response_through_stream_delta_callback():
 
     assert result["turn_exit_reason"] == "guardrail_halt"
     halt_text = result["final_response"]
-    assert "stopped retrying" in halt_text
+    assert "got stuck" in halt_text
 
     # The halt message must have been pushed through the callback at least
     # once.  Empty-queue SSE writers were the bug — clients saw no content
@@ -353,3 +363,44 @@ def test_guardrail_halt_emits_final_response_through_stream_delta_callback():
     assert halt_text in text_deltas, (
         f"halt message was never streamed; callback only saw {deltas!r}"
     )
+
+
+def test_refused_call_lets_the_model_change_course_without_ending_the_turn():
+    """A refused repeat is a silent nudge: the model gets an error back, tries
+    something else, and the turn finishes normally with no stop message."""
+    agent = _make_agent("web_search", max_iterations=10, config=_hard_stop_config())
+    responses = [
+        _mock_response(
+            content="",
+            finish_reason="tool_calls",
+            tool_calls=[_mock_tool_call("web_search", json.dumps({"query": "same"}), f"c{i}")],
+        )
+        for i in range(1, 4)
+    ] + [
+        _mock_response(
+            content="",
+            finish_reason="tool_calls",
+            tool_calls=[_mock_tool_call("web_search", json.dumps({"query": "different"}), "c4")],
+        ),
+        _mock_response(content="found it", finish_reason="stop", tool_calls=None),
+    ]
+    agent.client.chat.completions.create.side_effect = responses
+
+    def _search(name, args, *a, **kw):
+        if args.get("query") == "same":
+            return json.dumps({"error": "boom"})
+        return json.dumps({"results": ["ok"]})
+
+    with (
+        patch("run_agent.handle_function_call", side_effect=_search) as mock_hfc,
+        patch.object(agent, "_persist_session"),
+        patch.object(agent, "_save_trajectory"),
+        patch.object(agent, "_cleanup_task_resources"),
+    ):
+        result = agent.run_conversation("search")
+
+    assert mock_hfc.call_count == 3  # two failures, then the changed query
+    assert result["turn_exit_reason"] != "guardrail_halt"
+    assert result["final_response"] == "found it"
+    assert "guardrail" not in result
+
