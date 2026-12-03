@@ -239,7 +239,8 @@ class TestFalRouting:
             exif[0x0112] = orientation
             exif[0x010F] = "SomeCameraMaker"
             buf = io.BytesIO()
-            Image.new("RGB", (90, 30), "red").save(buf, format="JPEG", exif=exif)
+            Image.new("RGB", (90, 30), "red").save(
+                buf, format="JPEG", exif=exif, icc_profile=b"fake-icc")
             src = cfg_home / f"photo{orientation}.jpg"
             src.write_bytes(buf.getvalue())
 
@@ -249,6 +250,7 @@ class TestFalRouting:
             out = Image.open(io.BytesIO(sent))
             assert out.size == expected_size
             assert not out.getexif()
+            assert out.info.get("icc_profile") == b"fake-icc"
 
     def test_references_past_the_model_cap_are_never_read(self, cfg_home, monkeypatch):
         import tools.image_generation_tool as image_tool
