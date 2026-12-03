@@ -388,3 +388,25 @@ def test_repeated_refusals_reach_the_same_tool_halt():
     assert halt.code == "same_tool_failure_halt"
     assert controller.halt_decision is halt
 
+
+def test_alternating_a_refused_call_with_a_success_still_halts():
+    """A success resets the failure count, but not the refusal count."""
+    controller = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(hard_stop_enabled=True, exact_failure_block_after=2,
+                                same_tool_failure_halt_after=4)
+    )
+    bad = {"command": "make"}
+    for _ in range(2):
+        controller.after_call("terminal", bad, json.dumps({"exit_code": 2}), failed=True)
+
+    actions = []
+    for _ in range(10):
+        decision = controller.before_call("terminal", bad)
+        actions.append(decision.action)
+        if decision.action == "halt":
+            break
+        controller.after_call("terminal", {"command": "ls"}, json.dumps({"exit_code": 0}), failed=False)
+
+    assert actions == ["block", "block", "block", "halt"]
+    assert controller.halt_decision is not None
+

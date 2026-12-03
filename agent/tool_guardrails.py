@@ -235,6 +235,10 @@ class ToolCallGuardrailController:
     def reset_for_turn(self) -> None:
         self._exact_failure_counts: dict[ToolCallSignature, int] = {}
         self._same_tool_failure_counts: dict[str, int] = {}
+        # Refused calls per tool. Unlike the failure count, a success never
+        # resets this, so alternating a refused call with a passing one
+        # still ends the turn.
+        self._refusal_counts: dict[str, int] = {}
         self._no_progress: dict[ToolCallSignature, tuple[str, int]] = {}
         self._halt_decision: ToolGuardrailDecision | None = None
 
@@ -390,8 +394,12 @@ class ToolCallGuardrailController:
         """
         same_count = self._same_tool_failure_counts.get(tool_name, 0) + 1
         self._same_tool_failure_counts[tool_name] = same_count
-        if same_count < self.config.same_tool_failure_halt_after:
+        refusals = self._refusal_counts.get(tool_name, 0) + 1
+        self._refusal_counts[tool_name] = refusals
+        limit = self.config.same_tool_failure_halt_after
+        if same_count < limit and refusals < limit:
             return None
+        same_count = max(same_count, refusals)
         decision = ToolGuardrailDecision(
             action="halt",
             code="same_tool_failure_halt",

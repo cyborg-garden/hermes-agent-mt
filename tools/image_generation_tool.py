@@ -845,6 +845,7 @@ def image_generate_tool(
     seed: Optional[int] = None,
     image_url: Optional[str] = None,
     reference_image_urls: Optional[list] = None,
+    task_id: Optional[str] = None,
 ) -> str:
     """Generate an image from a text prompt, or edit a source image, via FAL.
 
@@ -937,6 +938,10 @@ def image_generate_tool(
             # Clamp reference count to the model's declared cap.
             max_refs = int(meta.get("max_reference_images") or 1)
             clamped_sources = source_images[:max_refs] if max_refs > 0 else source_images
+            # FAL downloads every source itself, so a path on this machine is
+            # useless to it. Inline local files (after clamping, so dropped
+            # references are never read) as size-capped data: URLs.
+            clamped_sources = [_inline_local_source(src, task_id) for src in clamped_sources]
             arguments = _build_fal_edit_payload(
                 model_id, prompt, clamped_sources, aspect_lc,
                 seed=seed, overrides=overrides,
@@ -1020,16 +1025,21 @@ def image_generate_tool(
     except Exception as e:
         generation_time = (datetime.datetime.now() - start_time).total_seconds()
         error_msg = f"Error generating image: {str(e)}"
-        logger.error("%s", error_msg, exc_info=True)
+        logger.error("%s", error_msg[:2000], exc_info=True)
 
+        # Provider validation errors can echo the request, including inlined
+        # base64 images; keep the model-facing text short.
+        error_text = str(e)
+        if len(error_text) > 1000:
+            error_text = error_text[:1000] + "… [truncated]"
         response_data = {
             "success": False,
             "image": None,
-            "error": str(e),
+            "error": error_text,
             "error_type": type(e).__name__,
         }
 
-        debug_call_data["error"] = error_msg
+        debug_call_data["error"] = error_msg[:2000]
         debug_call_data["generation_time"] = generation_time
         _debug.log_call("image_generate_tool", debug_call_data)
         _debug.save()
@@ -1531,32 +1541,20 @@ def _handle_image_generate(args, **kw):
     if krea_routed is not None:
         return _postprocess_image_generate_result(krea_routed, task_id=task_id)
 
-    # FAL downloads every source image itself, so a file path the agent can
-    # read means nothing to it. Inline local sources as data: URLs first.
-    try:
-        image_url = _inline_local_source(image_url, task_id)
-        if isinstance(reference_image_urls, (list, tuple)):
-            reference_image_urls = [
-                _inline_local_source(ref, task_id) for ref in reference_image_urls
-            ]
-    except Exception as exc:  # noqa: BLE001 - surfaced to the model as a tool error
-        return json.dumps({
-            "success": False,
-            "image": None,
-            "error": (
-                f"Could not read the source image: {exc}. Pass a public "
-                f"http(s) URL or the path of an image file this agent can read."
-            ),
-            "error_type": "source_image_unreadable",
-        })
-
     raw = image_generate_tool(
         prompt=prompt,
         aspect_ratio=aspect_ratio,
         image_url=image_url,
         reference_image_urls=reference_image_urls,
+        task_id=task_id,
     )
     return _postprocess_image_generate_result(raw, task_id=task_id)
+
+
+# FAL request bodies carry inlined images as base64 (4/3 larger), so keep each
+# source well under typical request limits.
+_INLINE_SOURCE_MAX_BYTES = 8 * 1024 * 1024
+_INLINE_SOURCE_MAX_SIDE = 4096
 
 
 def _inline_local_source(src: Any, task_id: str | None) -> Any:
@@ -1564,7 +1562,8 @@ def _inline_local_source(src: Any, task_id: str | None) -> Any:
 
     URLs, ``data:`` URLs and empty values pass through unchanged. Local paths
     go through ``tools.image_source``, which applies the same confinement,
-    secret-file guard, size cap and image sniff as the vision tool.
+    secret-file guard and image sniff as the vision tool. Images over
+    ``_INLINE_SOURCE_MAX_BYTES`` are downscaled; SVG is refused.
     """
     if not isinstance(src, str) or not src.strip():
         return src
@@ -1574,11 +1573,53 @@ def _inline_local_source(src: Any, task_id: str | None) -> Any:
     import base64
 
     from model_tools import _run_async
-    from tools.image_source import ResolveContext, resolve_image_source
+    from tools.image_source import ImageResolutionError, ResolveContext, resolve_image_source
 
-    resolved = _run_async(resolve_image_source(s, ResolveContext(task_id=task_id)))
-    encoded = base64.b64encode(resolved.data).decode("ascii")
-    return f"data:{resolved.mime};base64,{encoded}"
+    try:
+        resolved = _run_async(resolve_image_source(s, ResolveContext(task_id=task_id)))
+    except ImageResolutionError as exc:
+        raise ValueError(
+            f"Could not read the source image {s!r}: {exc}. Pass a public http(s) "
+            "URL or the path of an image file this agent can read."
+        ) from exc
+    if resolved.mime == "image/svg+xml":
+        raise ValueError(
+            f"Source image {s!r} is an SVG; convert it to PNG first."
+        )
+    data, mime = resolved.data, resolved.mime
+    if len(data) > _INLINE_SOURCE_MAX_BYTES:
+        data, mime = _shrink_source_image(data, s)
+    encoded = base64.b64encode(data).decode("ascii")
+    return f"data:{mime};base64,{encoded}"
+
+
+def _shrink_source_image(data: bytes, src: str) -> tuple[bytes, str]:
+    """Downscale an oversized source image to JPEG under the inline cap."""
+    import io
+
+    too_big = ValueError(
+        f"Source image {src!r} is {len(data) / (1024 * 1024):.1f} MB and could not "
+        f"be shrunk under {_INLINE_SOURCE_MAX_BYTES / (1024 * 1024):.1f} MB. "
+        "Use a smaller image."
+    )
+    try:
+        from PIL import Image
+    except Exception:  # noqa: BLE001 - Pillow is optional
+        raise too_big
+    try:
+        img = Image.open(io.BytesIO(data))
+        img = img.convert("RGB")
+        side = min(_INLINE_SOURCE_MAX_SIDE, max(img.size))
+        for _ in range(8):
+            img.thumbnail((side, side))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=85)
+            if buf.tell() <= _INLINE_SOURCE_MAX_BYTES:
+                return buf.getvalue(), "image/jpeg"
+            side = max(64, int(side * 0.7))
+    except Exception as exc:  # noqa: BLE001 - surfaced as a clear error below
+        raise too_big from exc
+    raise too_big
 
 
 # ---------------------------------------------------------------------------

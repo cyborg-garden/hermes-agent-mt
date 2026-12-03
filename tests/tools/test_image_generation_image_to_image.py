@@ -196,8 +196,48 @@ class TestFalRouting:
         )
         out = json.loads(raw)
         assert out["success"] is False
-        assert out["error_type"] == "source_image_unreadable"
+        assert "Could not read the source image" in out["error"]
         assert "endpoint" not in capture
+
+    def test_oversized_local_source_is_shrunk_under_the_cap(self, cfg_home, monkeypatch):
+        import base64
+        import io
+
+        PIL = pytest.importorskip("PIL.Image")
+        import tools.image_generation_tool as image_tool
+
+        monkeypatch.setenv("TERMINAL_ENV", "local")
+        monkeypatch.setattr(image_tool, "_INLINE_SOURCE_MAX_BYTES", 20_000)
+        _write_cfg(cfg_home, {"image_gen": {"model": "fal-ai/nano-banana-pro"}})
+        capture: dict = {}
+        self._patch_submit(monkeypatch, image_tool, capture)
+        buf = io.BytesIO()
+        PIL.effect_noise((600, 600), 80).convert("RGB").save(buf, format="PNG")
+        src = cfg_home / "big.png"
+        src.write_bytes(buf.getvalue())
+        assert src.stat().st_size > 20_000
+
+        raw = image_tool._handle_image_generate({"prompt": "x", "image_url": str(src)})
+        assert json.loads(raw)["success"] is True
+        sent = capture["arguments"]["image_urls"][0]
+        assert sent.startswith("data:image/jpeg;base64,")
+        assert len(base64.b64decode(sent.split(",", 1)[1])) <= 20_000
+
+    def test_references_past_the_model_cap_are_never_read(self, cfg_home, monkeypatch):
+        import tools.image_generation_tool as image_tool
+
+        monkeypatch.setenv("TERMINAL_ENV", "local")
+        _write_cfg(cfg_home, {"image_gen": {"model": "fal-ai/nano-banana-pro"}})
+        capture: dict = {}
+        self._patch_submit(monkeypatch, image_tool, capture)
+        seen: list = []
+        monkeypatch.setattr(image_tool, "_inline_local_source", lambda s, t: seen.append(s) or s)
+        cap = int(image_tool.FAL_MODELS["fal-ai/nano-banana-pro"].get("max_reference_images") or 1)
+        refs = [f"https://in/{i}.png" for i in range(cap + 5)]
+
+        image_tool._handle_image_generate({"prompt": "x", "image_url": "https://in/src.png",
+                                           "reference_image_urls": refs})
+        assert len(seen) == cap
 
     def test_reference_images_clamped_to_model_cap(self, cfg_home, monkeypatch):
         import tools.image_generation_tool as image_tool
