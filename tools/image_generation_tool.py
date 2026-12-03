@@ -512,9 +512,99 @@ def _upload_local_source_images(source_images: list, task_id: Optional[str] = No
             image = _run_async(resolve_image_source(src, ResolveContext(task_id=task_id)))
         except ImageResolutionError as exc:
             raise ValueError(f"Cannot use source image '{src}': {exc}") from exc
+        # Strip EXIF (GPS, device, timestamps) before the bytes leave.
+        data, mime = _strip_image_metadata(image.data, image.mime)
         _load_fal_client()
-        resolved.append(fal_client.upload(image.data, image.mime))
+        resolved.append(fal_client.upload(data, mime))
     return resolved
+
+
+def _strip_jpeg_metadata_segments(data: bytes) -> bytes:
+    """Drop EXIF/XMP/comment segments from a JPEG without touching pixels.
+
+    Keeps the ICC colour profile (APP2 ``ICC_PROFILE``) and Adobe colour info
+    (APP14 ``Adobe``). Anything unexpected returns the input unchanged.
+    """
+    if not data.startswith(b"\xff\xd8"):
+        return data
+    out = bytearray(b"\xff\xd8")
+    i = 2
+    n = len(data)
+    while i + 1 < n:
+        if data[i] != 0xFF:
+            return data
+        while i + 1 < n and data[i + 1] == 0xFF:  # fill bytes
+            i += 1
+        marker = data[i + 1]
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:  # standalone markers
+            out += data[i:i + 2]
+            i += 2
+            continue
+        if marker == 0xDA:  # start of scan: the rest is image data
+            out += data[i:]
+            return bytes(out)
+        if i + 4 > n:
+            return data
+        length = int.from_bytes(data[i + 2:i + 4], "big")
+        if length < 2 or i + 2 + length > n:
+            return data
+        segment = data[i:i + 2 + length]
+        body = segment[4:]
+        keep = True
+        if 0xE1 <= marker <= 0xEF or marker == 0xFE:
+            keep = (
+                (marker == 0xE2 and body.startswith(b"ICC_PROFILE\x00"))
+                or (marker == 0xEE and body.startswith(b"Adobe"))
+            )
+        if keep:
+            out += segment
+        i += 2 + length
+    return data
+
+
+def _strip_image_metadata(data: bytes, mime: str) -> tuple[bytes, str]:
+    """Remove EXIF (GPS, device, timestamps) before an image leaves the machine.
+
+    JPEG: metadata segments are dropped losslessly, unless the EXIF says the
+    pixels must be rotated, in which case the image is rotated and re-encoded.
+    PNG and WebP are re-saved without metadata. The colour profile is kept.
+    Without Pillow, or on any failure, JPEG falls back to the segment strip
+    and other formats go unchanged.
+    """
+    import io
+
+    try:
+        from PIL import Image, ImageOps
+    except Exception:  # noqa: BLE001 - Pillow is optional
+        return (_strip_jpeg_metadata_segments(data), mime) if mime == "image/jpeg" else (data, mime)
+    try:
+        img = Image.open(io.BytesIO(data))
+        icc = img.info.get("icc_profile")
+    except Exception:  # noqa: BLE001 - undecodable: send as-is, FAL will refuse it
+        return data, mime
+    if mime == "image/jpeg" and img.getexif().get(0x0112, 1) in (1, None):
+        stripped = _strip_jpeg_metadata_segments(data)
+        try:
+            Image.open(io.BytesIO(stripped)).load()  # never send a broken file
+            return stripped, mime
+        except Exception:  # noqa: BLE001 - fall through to a clean re-encode
+            logger.debug("lossless JPEG strip did not decode; re-encoding")
+    try:
+        fmt = {"image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WEBP"}.get(mime)
+        if fmt is None:
+            return data, mime
+        img = ImageOps.exif_transpose(img)
+        if fmt == "JPEG":
+            img = img.convert("RGB")
+        options: dict = {"icc_profile": icc} if icc else {}
+        if fmt in ("JPEG", "WEBP"):
+            options["quality"] = 95
+        buf = io.BytesIO()
+        img.save(buf, format=fmt, **options)
+        return buf.getvalue(), mime
+    except Exception:  # noqa: BLE001 - never block generation on metadata stripping
+        logger.debug("metadata strip skipped for %s source", mime, exc_info=True)
+        return data, mime
 
 
 def _submit_fal_request(model: str, arguments: Dict[str, Any]):
@@ -1058,16 +1148,22 @@ def image_generate_tool(
     except Exception as e:
         generation_time = (datetime.datetime.now() - start_time).total_seconds()
         error_msg = f"Error generating image: {str(e)}"
-        logger.error("%s", error_msg, exc_info=True)
+        # Provider validation errors can echo the request; keep log lines and
+        # the model-facing text bounded. The traceback goes to debug only.
+        logger.error("%s", error_msg[:2000])
+        logger.debug("image generation traceback", exc_info=True)
 
+        error_text = str(e)
+        if len(error_text) > 1000:
+            error_text = error_text[:1000] + "… [truncated]"
         response_data = {
             "success": False,
             "image": None,
-            "error": str(e),
+            "error": error_text,
             "error_type": type(e).__name__,
         }
 
-        debug_call_data["error"] = error_msg
+        debug_call_data["error"] = error_msg[:2000]
         debug_call_data["generation_time"] = generation_time
         _debug.log_call("image_generate_tool", debug_call_data)
         _debug.save()

@@ -356,6 +356,62 @@ def test_after_call_survives_lone_surrogates_in_result_and_args():
     assert controller.before_call("web_search", {"query": dirty}).action == "block"
 
 
+def test_block_refuses_the_call_without_ending_the_turn():
+    controller = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(hard_stop_enabled=True, exact_failure_block_after=2,
+                                same_tool_failure_halt_after=8)
+    )
+    args = {"query": "same"}
+    for _ in range(2):
+        controller.after_call("web_search", args, json.dumps({"error": "boom"}), failed=True)
+
+    blocked = controller.before_call("web_search", args)
+    assert blocked.action == "block"
+    assert not blocked.allows_execution
+    assert not blocked.should_halt
+    assert controller.halt_decision is None
+    assert controller.before_call("web_search", {"query": "other"}).allows_execution
+
+
+def test_repeated_refusals_reach_the_same_tool_halt():
+    controller = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(hard_stop_enabled=True, exact_failure_block_after=2,
+                                same_tool_failure_halt_after=4)
+    )
+    args = {"query": "same"}
+    for _ in range(2):
+        controller.after_call("web_search", args, json.dumps({"error": "boom"}), failed=True)
+
+    assert controller.before_call("web_search", args).action == "block"  # 3rd
+    halt = controller.before_call("web_search", args)  # 4th
+    assert halt.action == "halt"
+    assert halt.code == "same_tool_failure_halt"
+    assert controller.halt_decision is halt
+
+
+def test_alternating_a_refused_call_with_a_success_still_halts():
+    """A success resets the failure count, but not the refusal count."""
+    controller = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(hard_stop_enabled=True, exact_failure_block_after=2,
+                                same_tool_failure_halt_after=4)
+    )
+    bad = {"command": "make"}
+    for _ in range(2):
+        controller.after_call("terminal", bad, json.dumps({"exit_code": 2}), failed=True)
+
+    actions = []
+    for _ in range(10):
+        decision = controller.before_call("terminal", bad)
+        actions.append(decision.action)
+        if decision.action == "halt":
+            break
+        controller.after_call("terminal", {"command": "ls"}, json.dumps({"exit_code": 0}), failed=False)
+
+    assert actions == ["block", "block", "block", "halt"]
+    assert controller.halt_decision is not None
+
+
+
 def test_reset_for_compaction_allows_rereading_what_the_summary_dropped():
     controller = ToolCallGuardrailController(
         ToolCallGuardrailConfig(hard_stop_enabled=True, exact_failure_block_after=2, no_progress_block_after=2)

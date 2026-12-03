@@ -160,7 +160,9 @@ class ToolGuardrailDecision:
 
     @property
     def should_halt(self) -> bool:
-        return self.action in {"block", "halt"}
+        # A block refuses one call and hands the model an error so it can
+        # change course; only a halt ends the turn.
+        return self.action == "halt"
 
     def to_metadata(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -238,6 +240,10 @@ class ToolCallGuardrailController:
     def reset_for_turn(self) -> None:
         self._exact_failure_counts: dict[ToolCallSignature, int] = {}
         self._same_tool_failure_counts: dict[str, int] = {}
+        # Refused calls per tool. Unlike the failure count, a success never
+        # resets this, so alternating a refused call with a passing one
+        # still ends the turn.
+        self._refusal_counts: dict[str, int] = {}
         self._no_progress: dict[ToolCallSignature, tuple[str, int]] = {}
         self._no_progress_carried: dict[ToolCallSignature, int] = {}
         self._halt_decision: ToolGuardrailDecision | None = None
@@ -273,20 +279,21 @@ class ToolCallGuardrailController:
 
         exact_count = self._exact_failure_counts.get(signature, 0)
         if exact_count >= self.config.exact_failure_block_after:
-            decision = ToolGuardrailDecision(
+            halt = self._count_blocked_call(tool_name, signature)
+            if halt is not None:
+                return halt
+            return ToolGuardrailDecision(
                 action="block",
                 code="repeated_exact_failure_block",
                 message=(
-                    f"Blocked {tool_name}: the same tool call failed {exact_count} "
-                    "times with identical arguments. Stop retrying it unchanged; "
-                    "change strategy or explain the blocker."
+                    f"Not run: this exact {tool_name} call already failed {exact_count} "
+                    "times. Read the last error, then change the arguments or use a "
+                    "different tool. Identical retries will keep being refused."
                 ),
                 tool_name=tool_name,
                 count=exact_count,
                 signature=signature,
             )
-            self._halt_decision = decision
-            return decision
 
         if self._is_idempotent(tool_name):
             record = self._no_progress.get(signature)
@@ -299,20 +306,21 @@ class ToolCallGuardrailController:
                     or total >= self.config.no_progress_block_after * _COMPACTION_REPEAT_ALLOWANCE
                 ):
                     repeat_count = total
-                    decision = ToolGuardrailDecision(
+                    halt = self._count_blocked_call(tool_name, signature)
+                    if halt is not None:
+                        return halt
+                    return ToolGuardrailDecision(
                         action="block",
                         code="idempotent_no_progress_block",
                         message=(
-                            f"Blocked {tool_name}: this read-only call returned the same "
-                            f"result {repeat_count} times. Stop repeating it unchanged; "
-                            "use the result already provided or try a different query."
+                            f"Not run: this read-only {tool_name} call returned the same "
+                            f"result {repeat_count} times. Use the result you already "
+                            "have or try a different query."
                         ),
                         tool_name=tool_name,
                         count=repeat_count,
                         signature=signature,
                     )
-                    self._halt_decision = decision
-                    return decision
 
         return ToolGuardrailDecision(tool_name=tool_name, signature=signature)
 
@@ -407,6 +415,36 @@ class ToolCallGuardrailController:
             )
 
         return ToolGuardrailDecision(tool_name=tool_name, count=repeat_count, signature=signature)
+
+    def _count_blocked_call(
+        self, tool_name: str, signature: ToolCallSignature
+    ) -> ToolGuardrailDecision | None:
+        """Count a refused call as a failure of its tool.
+
+        A model that keeps sending refused calls still reaches the same-tool
+        halt, so a block can never become an endless loop of refusals.
+        """
+        same_count = self._same_tool_failure_counts.get(tool_name, 0) + 1
+        self._same_tool_failure_counts[tool_name] = same_count
+        refusals = self._refusal_counts.get(tool_name, 0) + 1
+        self._refusal_counts[tool_name] = refusals
+        limit = self.config.same_tool_failure_halt_after
+        if same_count < limit and refusals < limit:
+            return None
+        same_count = max(same_count, refusals)
+        decision = ToolGuardrailDecision(
+            action="halt",
+            code="same_tool_failure_halt",
+            message=(
+                f"Stopped {tool_name}: it failed or was refused {same_count} times "
+                "this turn."
+            ),
+            tool_name=tool_name,
+            count=same_count,
+            signature=signature,
+        )
+        self._halt_decision = decision
+        return decision
 
     def _is_idempotent(self, tool_name: str) -> bool:
         if tool_name in self.config.mutating_tools:

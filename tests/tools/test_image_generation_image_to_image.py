@@ -191,6 +191,63 @@ class TestFalRouting:
             "https://fal.media/files/frame.png", "https://in/ref.png",
         ]
 
+    def test_uploaded_photo_loses_its_exif_and_keeps_orientation_and_colour(
+        self, cfg_home, monkeypatch, tmp_path
+    ):
+        import io
+
+        Image = pytest.importorskip("PIL.Image")
+        import tools.image_generation_tool as image_tool
+
+        _write_cfg(cfg_home, {"image_gen": {"model": "fal-ai/nano-banana-pro"}})
+        for orientation, expected_size in ((1, (90, 30)), (6, (30, 90))):
+            capture: dict = {}
+            self._patch_submit(monkeypatch, image_tool, capture)
+            uploaded: list = []
+
+            class _FakeFal:
+                @staticmethod
+                def upload(data, content_type):
+                    uploaded.append(data)
+                    return "https://fal.media/files/x.jpg"
+
+            monkeypatch.setattr(image_tool, "fal_client", _FakeFal)
+            exif = Image.Exif()
+            exif[0x0112] = orientation
+            exif[0x010F] = "SomeCameraMaker"
+            buf = io.BytesIO()
+            Image.new("RGB", (90, 30), "red").save(
+                buf, format="JPEG", exif=exif, icc_profile=b"fake-icc")
+            src = tmp_path / f"photo{orientation}.jpg"
+            src.write_bytes(buf.getvalue())
+
+            image_tool.image_generate_tool(prompt="x", image_url=str(src))
+            sent = uploaded[0]
+            assert b"SomeCameraMaker" not in sent
+            out = Image.open(io.BytesIO(sent))
+            assert out.size == expected_size
+            assert not out.getexif()
+            assert out.info.get("icc_profile") == b"fake-icc"
+
+    def test_broken_lossless_strip_falls_back_to_a_clean_reencode(self, monkeypatch):
+        import io
+
+        Image = pytest.importorskip("PIL.Image")
+        import tools.image_generation_tool as image_tool
+
+        exif = Image.Exif()
+        exif[0x010F] = "SomeCameraMaker"
+        buf = io.BytesIO()
+        Image.new("RGB", (40, 20), "blue").save(buf, format="JPEG", exif=exif)
+        data = buf.getvalue()
+        monkeypatch.setattr(image_tool, "_strip_jpeg_metadata_segments", lambda d: d[: len(d) // 2])
+
+        out, _mime = image_tool._strip_image_metadata(data, "image/jpeg")
+        img = Image.open(io.BytesIO(out))
+        img.load()
+        assert img.size == (40, 20)
+        assert b"SomeCameraMaker" not in out
+
     def test_missing_local_file_fails_without_calling_the_model(self, cfg_home, monkeypatch, tmp_path):
         import tools.image_generation_tool as image_tool
 

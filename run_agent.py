@@ -6041,12 +6041,17 @@ class AIAgent:
             self._tool_guardrail_halt_decision = decision
 
     def _toolguard_controlled_halt_response(self, decision: ToolGuardrailDecision) -> str:
-        tool = decision.tool_name or "a tool"
+        # Shown to the person, who may not be technical: say what happened,
+        # that nothing is broken, and what to reply. The code stays in logs.
+        logger.info(
+            "Tool guardrail halt: tool=%s code=%s count=%s",
+            decision.tool_name, decision.code, decision.count,
+        )
         return (
-            f"I stopped retrying {tool} because it hit the tool-call guardrail "
-            f"({decision.code}) after {decision.count} repeated non-progressing "
-            "attempts. The last tool result explains the blocker; the next step is "
-            "to change strategy instead of repeating the same call."
+            f"Sorry, I got stuck {_friendly_tool_activity(decision.tool_name)}: it kept "
+            "going wrong the same way, so I stopped instead of trying the same thing "
+            "over and over. Nothing is broken. Reply with what you'd like me to "
+            "change, or just say \"try another way\"."
         )
 
     def _append_guardrail_observation(
@@ -6333,6 +6338,32 @@ class AIAgent:
         """Forwarder — see ``agent.codex_runtime.run_codex_app_server_turn``."""
         from agent.codex_runtime import run_codex_app_server_turn
         return run_codex_app_server_turn(self, user_message=user_message, original_user_message=original_user_message, messages=messages, effective_task_id=effective_task_id, should_review_memory=should_review_memory)
+
+
+_FRIENDLY_TOOL_ACTIVITIES = {
+    "image_generate": "making the image",
+    "video_generate": "making the video",
+    "web_search": "searching the web",
+    "web_extract": "reading a web page",
+    "terminal": "running a command",
+    "execute_code": "running some code",
+    "read_file": "reading a file",
+    "write_file": "writing a file",
+    "patch": "editing a file",
+    "browser_navigate": "using the browser",
+    "send_message": "sending a message",
+    "delegate_task": "handing off a task",
+}
+
+
+def _friendly_tool_activity(tool_name: str | None) -> str:
+    """Plain words for what a tool was doing, for messages a person reads."""
+    if not tool_name:
+        return "on one step"
+    if tool_name in _FRIENDLY_TOOL_ACTIVITIES:
+        return _FRIENDLY_TOOL_ACTIVITIES[tool_name]
+    return "using " + tool_name.replace("_", " ")
+
 
 def main(
     query: str = None,
