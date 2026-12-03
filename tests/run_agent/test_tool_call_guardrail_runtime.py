@@ -44,7 +44,7 @@ def _make_agent(*tool_names: str, max_iterations: int = 10, config: dict | None 
         patch("run_agent.OpenAI"),
     ):
         agent = AIAgent(
-            api_key="test-key-1234567890",
+            api_key="test-key",
             base_url="https://openrouter.ai/api/v1",
             max_iterations=max_iterations,
             quiet_mode=True,
