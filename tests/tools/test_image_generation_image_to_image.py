@@ -223,6 +223,33 @@ class TestFalRouting:
         assert sent.startswith("data:image/jpeg;base64,")
         assert len(base64.b64decode(sent.split(",", 1)[1])) <= 20_000
 
+    def test_inlined_photo_loses_its_exif_and_keeps_its_orientation(self, cfg_home, monkeypatch):
+        import base64
+        import io
+
+        Image = pytest.importorskip("PIL.Image")
+        import tools.image_generation_tool as image_tool
+
+        monkeypatch.setenv("TERMINAL_ENV", "local")
+        _write_cfg(cfg_home, {"image_gen": {"model": "fal-ai/nano-banana-pro"}})
+        for orientation, expected_size in ((1, (90, 30)), (6, (30, 90))):
+            capture: dict = {}
+            self._patch_submit(monkeypatch, image_tool, capture)
+            exif = Image.Exif()
+            exif[0x0112] = orientation
+            exif[0x010F] = "SomeCameraMaker"
+            buf = io.BytesIO()
+            Image.new("RGB", (90, 30), "red").save(buf, format="JPEG", exif=exif)
+            src = cfg_home / f"photo{orientation}.jpg"
+            src.write_bytes(buf.getvalue())
+
+            image_tool._handle_image_generate({"prompt": "x", "image_url": str(src)})
+            sent = base64.b64decode(capture["arguments"]["image_urls"][0].split(",", 1)[1])
+            assert b"SomeCameraMaker" not in sent
+            out = Image.open(io.BytesIO(sent))
+            assert out.size == expected_size
+            assert not out.getexif()
+
     def test_references_past_the_model_cap_are_never_read(self, cfg_home, monkeypatch):
         import tools.image_generation_tool as image_tool
 

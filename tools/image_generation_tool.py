@@ -1025,7 +1025,10 @@ def image_generate_tool(
     except Exception as e:
         generation_time = (datetime.datetime.now() - start_time).total_seconds()
         error_msg = f"Error generating image: {str(e)}"
-        logger.error("%s", error_msg[:2000], exc_info=True)
+        # The exception text can echo the request (inlined base64 images), so
+        # log a bounded message and keep the traceback at debug level only.
+        logger.error("%s", error_msg[:2000])
+        logger.debug("image generation traceback", exc_info=True)
 
         # Provider validation errors can echo the request, including inlined
         # base64 images; keep the model-facing text short.
@@ -1589,8 +1592,65 @@ def _inline_local_source(src: Any, task_id: str | None) -> Any:
     data, mime = resolved.data, resolved.mime
     if len(data) > _INLINE_SOURCE_MAX_BYTES:
         data, mime = _shrink_source_image(data, s)
+    else:
+        data, mime = _strip_image_metadata(data, mime)
     encoded = base64.b64encode(data).decode("ascii")
     return f"data:{mime};base64,{encoded}"
+
+
+def _strip_jpeg_metadata_segments(data: bytes) -> bytes:
+    """Drop APP1-APP15 and COM segments from a JPEG without touching pixels."""
+    if not data.startswith(b"\xff\xd8"):
+        return data
+    out = bytearray(b"\xff\xd8")
+    i = 2
+    while i + 4 <= len(data):
+        if data[i] != 0xFF:
+            return data  # not a marker where one should be; leave it alone
+        marker = data[i + 1]
+        if marker == 0xDA:  # start of scan: the rest is image data
+            out += data[i:]
+            return bytes(out)
+        length = int.from_bytes(data[i + 2:i + 4], "big")
+        segment = data[i:i + 2 + length]
+        if not (0xE1 <= marker <= 0xEF or marker == 0xFE):
+            out += segment
+        i += 2 + length
+    return data
+
+
+def _strip_image_metadata(data: bytes, mime: str) -> tuple[bytes, str]:
+    """Remove EXIF (GPS, device, timestamps) before an image leaves the machine.
+
+    JPEG: metadata segments are dropped losslessly, unless the EXIF says the
+    pixels must be rotated, in which case the image is rotated and re-encoded.
+    PNG and WebP are re-saved without metadata (PNG is lossless). Anything
+    else, or any failure, returns the bytes unchanged.
+    """
+    import io
+
+    try:
+        from PIL import Image, ImageOps
+    except Exception:  # noqa: BLE001 - Pillow is optional
+        return (_strip_jpeg_metadata_segments(data), mime) if mime == "image/jpeg" else (data, mime)
+    try:
+        img = Image.open(io.BytesIO(data))
+        if mime == "image/jpeg":
+            if img.getexif().get(0x0112, 1) in (1, None):
+                return _strip_jpeg_metadata_segments(data), mime
+            img = ImageOps.exif_transpose(img).convert("RGB")
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=95)
+            return buf.getvalue(), mime
+        if mime in ("image/png", "image/webp"):
+            img = ImageOps.exif_transpose(img)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG" if mime == "image/png" else "WEBP",
+                     **({"lossless": True} if mime == "image/webp" else {}))
+            return buf.getvalue(), mime
+    except Exception:  # noqa: BLE001 - never block generation on metadata stripping
+        logger.debug("metadata strip skipped for %s source", mime, exc_info=True)
+    return data, mime
 
 
 def _shrink_source_image(data: bytes, src: str) -> tuple[bytes, str]:
@@ -1607,8 +1667,10 @@ def _shrink_source_image(data: bytes, src: str) -> tuple[bytes, str]:
     except Exception:  # noqa: BLE001 - Pillow is optional
         raise too_big
     try:
+        from PIL import ImageOps
+
         img = Image.open(io.BytesIO(data))
-        img = img.convert("RGB")
+        img = ImageOps.exif_transpose(img).convert("RGB")
         side = min(_INLINE_SOURCE_MAX_SIDE, max(img.size))
         for _ in range(8):
             img.thumbnail((side, side))
