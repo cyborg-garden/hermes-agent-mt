@@ -172,8 +172,8 @@ class TestFalRouting:
 
         class _FakeFal:
             @staticmethod
-            def upload_file(path):
-                uploaded.append(path)
+            def upload(data, content_type):
+                uploaded.append((data, content_type))
                 return "https://fal.media/files/frame.png"
 
         monkeypatch.setattr(image_tool, "fal_client", _FakeFal)
@@ -186,7 +186,7 @@ class TestFalRouting:
         )
         out = json.loads(raw)
         assert out["success"] is True
-        assert uploaded == [str(local)]
+        assert uploaded == [(local.read_bytes(), "image/png")]
         assert capture["arguments"]["image_urls"] == [
             "https://fal.media/files/frame.png", "https://in/ref.png",
         ]
@@ -220,8 +220,8 @@ class TestFalRouting:
 
         class _FakeFal:
             @staticmethod
-            def upload_file(path):
-                uploaded.append(path)
+            def upload(data, content_type):
+                uploaded.append((data, content_type))
                 return "https://fal.media/files/x"
 
         monkeypatch.setattr(image_tool, "fal_client", _FakeFal)

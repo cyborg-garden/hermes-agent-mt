@@ -366,7 +366,6 @@ def test_reset_for_compaction_allows_rereading_what_the_summary_dropped():
 
     controller.reset_for_compaction()
 
-    assert controller.halt_decision is None
     assert controller.before_call("skill_view", {"name": "studio"}).action == "allow"
 
 
@@ -380,3 +379,18 @@ def test_reset_for_compaction_keeps_failure_streaks():
     controller.reset_for_compaction()
 
     assert controller.before_call("web_search", {"query": "same"}).action == "block"
+
+
+def test_read_loop_that_survives_many_compactions_is_still_blocked():
+    controller = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(hard_stop_enabled=True, no_progress_block_after=2)
+    )
+    for _ in range(8):
+        assert controller.before_call("read_file", {"path": "/tmp/x"}).action == "allow"
+        controller.after_call("read_file", {"path": "/tmp/x"}, "same", failed=False)
+        controller.reset_for_compaction()
+
+    assert controller.before_call("read_file", {"path": "/tmp/x"}).action == "block"
+
+    controller.reset_for_turn()
+    assert controller.before_call("read_file", {"path": "/tmp/x"}).action == "allow"

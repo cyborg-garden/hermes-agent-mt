@@ -223,6 +223,11 @@ def classify_tool_failure(tool_name: str, result: str | None) -> tuple[bool, str
     return False, ""
 
 
+# A read-only call may repeat this many times the block threshold across
+# context summaries in one turn before it is blocked regardless.
+_COMPACTION_REPEAT_ALLOWANCE = 4
+
+
 class ToolCallGuardrailController:
     """Per-turn controller for repeated failed/non-progressing tool calls."""
 
@@ -234,6 +239,7 @@ class ToolCallGuardrailController:
         self._exact_failure_counts: dict[ToolCallSignature, int] = {}
         self._same_tool_failure_counts: dict[str, int] = {}
         self._no_progress: dict[ToolCallSignature, tuple[str, int]] = {}
+        self._no_progress_carried: dict[ToolCallSignature, int] = {}
         self._halt_decision: ToolGuardrailDecision | None = None
 
     def reset_for_compaction(self) -> None:
@@ -243,11 +249,16 @@ class ToolCallGuardrailController:
         file again is the correct move, and its result is identical by design.
         Counting that as a no-progress loop halts healthy long turns. Failure
         streaks stay: a call that kept failing still fails after a summary.
+
+        The forgotten counts are carried in a per-turn total, so a read loop
+        that survives many summaries is still blocked, at
+        ``_COMPACTION_REPEAT_ALLOWANCE`` times the usual threshold.
         """
+        for signature, (_result_hash, repeat_count) in self._no_progress.items():
+            self._no_progress_carried[signature] = (
+                self._no_progress_carried.get(signature, 0) + repeat_count
+            )
         self._no_progress = {}
-        halt = self._halt_decision
-        if halt is not None and halt.code == "idempotent_no_progress_block":
-            self._halt_decision = None
 
     @property
     def halt_decision(self) -> ToolGuardrailDecision | None:
@@ -277,9 +288,15 @@ class ToolCallGuardrailController:
 
         if self._is_idempotent(tool_name):
             record = self._no_progress.get(signature)
-            if record is not None:
-                _result_hash, repeat_count = record
-                if repeat_count >= self.config.no_progress_block_after:
+            carried = self._no_progress_carried.get(signature, 0)
+            if record is not None or carried:
+                repeat_count = record[1] if record is not None else 0
+                total = carried + repeat_count
+                if (
+                    repeat_count >= self.config.no_progress_block_after
+                    or total >= self.config.no_progress_block_after * _COMPACTION_REPEAT_ALLOWANCE
+                ):
+                    repeat_count = total
                     decision = ToolGuardrailDecision(
                         action="block",
                         code="idempotent_no_progress_block",
