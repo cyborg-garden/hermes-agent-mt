@@ -255,9 +255,11 @@ class ToolCallGuardrailController:
         ``_COMPACTION_REPEAT_ALLOWANCE`` times the usual threshold.
         """
         for signature, (_result_hash, repeat_count) in self._no_progress.items():
-            self._no_progress_carried[signature] = (
-                self._no_progress_carried.get(signature, 0) + repeat_count
-            )
+            # Count only repeats; the first read after a summary is expected.
+            if repeat_count > 1:
+                self._no_progress_carried[signature] = (
+                    self._no_progress_carried.get(signature, 0) + repeat_count - 1
+                )
         self._no_progress = {}
 
     @property

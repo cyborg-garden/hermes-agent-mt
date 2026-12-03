@@ -383,14 +383,25 @@ def test_reset_for_compaction_keeps_failure_streaks():
 
 def test_read_loop_that_survives_many_compactions_is_still_blocked():
     controller = ToolCallGuardrailController(
-        ToolCallGuardrailConfig(hard_stop_enabled=True, no_progress_block_after=2)
+        ToolCallGuardrailConfig(hard_stop_enabled=True, no_progress_block_after=3)
     )
-    for _ in range(8):
-        assert controller.before_call("read_file", {"path": "/tmp/x"}).action == "allow"
-        controller.after_call("read_file", {"path": "/tmp/x"}, "same", failed=False)
+    for _ in range(12):
+        for _ in range(2):
+            assert controller.before_call("read_file", {"path": "/tmp/x"}).action == "allow"
+            controller.after_call("read_file", {"path": "/tmp/x"}, "same", failed=False)
         controller.reset_for_compaction()
 
     assert controller.before_call("read_file", {"path": "/tmp/x"}).action == "block"
 
     controller.reset_for_turn()
     assert controller.before_call("read_file", {"path": "/tmp/x"}).action == "allow"
+
+
+def test_one_read_per_compaction_is_never_a_loop():
+    controller = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(hard_stop_enabled=True, no_progress_block_after=2)
+    )
+    for _ in range(40):
+        assert controller.before_call("skill_view", {"name": "studio"}).action == "allow"
+        controller.after_call("skill_view", {"name": "studio"}, "same", failed=False)
+        controller.reset_for_compaction()
