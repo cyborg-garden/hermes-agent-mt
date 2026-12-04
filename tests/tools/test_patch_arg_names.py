@@ -53,7 +53,8 @@ def test_empty_new_string_is_a_valid_deletion(tmp_path):
         {"mode": "replace", "path": str(target), "old_string": " drop", "new_string": ""},
         task_id="patch-arg-names",
     ))
-    assert "missing required field" not in str(out.get("error", ""))
+    assert not out.get("error")
+    assert target.read_text() == "keep\n"
 
 
 def test_extra_argument_on_a_complete_call_is_ignored(tmp_path):
@@ -64,4 +65,23 @@ def test_extra_argument_on_a_complete_call_is_ignored(tmp_path):
          "new_string": "two", "note": "harmless"},
         task_id="patch-arg-names",
     ))
-    assert "Unknown argument" not in str(out.get("error", ""))
+    assert not out.get("error")
+    assert target.read_text() == "two\n"
+
+
+def test_short_stray_name_gets_no_rename_guess():
+    err = _error({"mode": "replace", "a": "/tmp/x", "old_string": "a", "new_string": "b"})
+    assert "missing required field 'path'" in err
+    assert "Unknown argument: 'a'" in err
+    assert "->" not in err
+
+
+def test_empty_old_string_and_empty_patch_are_missing():
+    assert "'old_string'" in _error(
+        {"mode": "replace", "path": "/tmp/x", "old_string": "", "new_string": "b"})
+    assert "missing required field 'patch'" in _error({"mode": "patch", "patch": ""})
+
+
+def test_non_string_mode_keeps_the_unknown_mode_error():
+    out = json.loads(_handle_patch({"mode": ["replace"], "path": "x"}, task_id="patch-arg-names"))
+    assert "Unknown mode" in out["error"]

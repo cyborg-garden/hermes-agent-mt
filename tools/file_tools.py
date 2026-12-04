@@ -2095,7 +2095,7 @@ def _patch_argument_error(args) -> str | None:
     refuses it.
     """
     mode = args.get("mode", "replace")
-    required = _PATCH_REQUIRED_BY_MODE.get(mode)
+    required = _PATCH_REQUIRED_BY_MODE.get(mode) if isinstance(mode, str) else None
     if required is None:
         return None
     missing = [
@@ -2106,7 +2106,7 @@ def _patch_argument_error(args) -> str | None:
         return None
 
     known = list(PATCH_SCHEMA["parameters"]["properties"])
-    unknown = [key for key in args if key not in known]
+    unknown = [key for key in args if isinstance(key, str) and key not in known]
     fields = ", ".join(f"'{name}'" for name in missing)
     message = (
         f"patch: missing required field{'s' if len(missing) > 1 else ''} {fields} "
@@ -2122,7 +2122,7 @@ def _patch_argument_error(args) -> str | None:
         # which pairs 'path_string' with 'old_string'.
         renames = []
         for key in unknown:
-            contained = [name for name in missing if name in key or key in name]
+            contained = [name for name in missing if name in key]
             match = (
                 [max(contained, key=len)] if contained
                 else difflib.get_close_matches(key, missing, n=1, cutoff=0.6)
