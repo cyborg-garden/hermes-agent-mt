@@ -2079,8 +2079,67 @@ def _handle_write_file(args, **kw):
     )
 
 
+_PATCH_REQUIRED_BY_MODE = {
+    "replace": ("path", "old_string", "new_string"),
+    "patch": ("patch",),
+}
+
+
+def _patch_argument_error(args) -> str | None:
+    """Explain a patch call that is missing a required argument.
+
+    Names the missing fields, the full required set for the mode, and any
+    argument the tool does not know, with the nearest real name. A bare
+    "path required" gives a model that invented ``path_string`` nothing to
+    correct against, so it re-sends the same call until the loop guard
+    refuses it.
+    """
+    mode = args.get("mode", "replace")
+    required = _PATCH_REQUIRED_BY_MODE.get(mode) if isinstance(mode, str) else None
+    if required is None:
+        return None
+    missing = [
+        name for name in required
+        if args.get(name) is None or (name != "new_string" and args.get(name) == "")
+    ]
+    if not missing:
+        return None
+
+    known = list(PATCH_SCHEMA["parameters"]["properties"])
+    unknown = [key for key in args if isinstance(key, str) and key not in known]
+    fields = ", ".join(f"'{name}'" for name in missing)
+    message = (
+        f"patch: missing required field{'s' if len(missing) > 1 else ''} {fields} "
+        f"for mode='{mode}'. Required: {', '.join(required)}."
+    )
+    if unknown:
+        import difflib
+
+        message += " Unknown argument" + ("s" if len(unknown) > 1 else "") + ": "
+        message += ", ".join(f"'{key}'" for key in unknown) + "."
+        # Only a missing field is a useful rename target. A name contained
+        # in the stray key ('path' in 'path_string') beats string similarity,
+        # which pairs 'path_string' with 'old_string'.
+        renames = []
+        for key in unknown:
+            contained = [name for name in missing if name in key]
+            match = (
+                [max(contained, key=len)] if contained
+                else difflib.get_close_matches(key, missing, n=1, cutoff=0.6)
+            )
+            if match:
+                renames.append(f"'{key}' -> '{match[0]}'")
+        if renames:
+            message += " Rename: " + ", ".join(renames) + "."
+    message += " Re-emit the call with exactly these argument names."
+    return message
+
+
 def _handle_patch(args, **kw):
     tid = kw.get("task_id") or "default"
+    argument_error = _patch_argument_error(args)
+    if argument_error:
+        return tool_error(argument_error)
     return patch_tool(
         mode=args.get("mode", "replace"), path=args.get("path"),
         old_string=args.get("old_string"), new_string=args.get("new_string"),
