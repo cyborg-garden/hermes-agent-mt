@@ -475,8 +475,8 @@ async def test_bot_cannot_approve_or_deny_with_admin_only_off(cmd):
     from unittest.mock import patch
     from gateway.platforms.base import MessageEvent
     from tests.gateway.test_approval_admin_gating import _clear_approval_state, _make_runner
-    from tools.approval import _gateway_queues
-    from tools.approval_gateway_wait import _ApprovalEntry
+    from approval.gate import _gateway_queues
+    from approval.gateway_wait import _ApprovalEntry
 
     _clear_approval_state()
     runner = _make_runner()
@@ -487,7 +487,7 @@ async def test_bot_cannot_approve_or_deny_with_admin_only_off(cmd):
     entry = _ApprovalEntry({"command": "rm -rf /"})
     _gateway_queues[runner._session_key_for_source(src)] = [entry]
     handler = getattr(runner, f"_handle_{cmd}_command")
-    with patch("tools.approval_context._get_approval_config", return_value={"admin_only": False}):
+    with patch("approval.context._get_approval_config", return_value={"admin_only": False}):
         result = await handler(MessageEvent(text=f"/{cmd}", source=src, message_id="m1"))
     assert "not authorized" in result.lower()
     assert not entry.event.is_set()
@@ -660,7 +660,7 @@ async def test_discord_bot_skill_command_refused(monkeypatch):
 @pytest.mark.asyncio
 async def test_discord_bot_cannot_answer_pending_slash_confirm(monkeypatch):
     from gateway.platforms.base import MessageEvent
-    from tools import slash_confirm
+    from approval import slash_confirm
 
     runner = _bot_runner(monkeypatch)
     src = _discord_src()

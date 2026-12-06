@@ -23,6 +23,10 @@ from terminal_backends.environment import BaseEnvironment, _SHELL_ENV_NAME_RE
 from terminal_backends.environment_output import _pipe_stdin
 from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.process_identity import own_process_groups, release_process_groups
+# Fork #106: loaded with this module, not inside _inject_github_app_gh_token. Every spawn surface
+# calls the injector, including `hermes update` after the checkout has moved; a first import there
+# would load the replacement tree's module into the old process.
+from hermes_cli import git_credentials_boot as _git_credentials_boot, github_app_token as _github_app_token
 from gateway import systemd_scope
 from gateway.status import _pid_exists
 from gateway.bridged_env import BRIDGED_ENV_MARKER_PREFIX, bridged_env_digest, drop_bridge_markers
@@ -341,11 +345,66 @@ def _filter_secret_env(
             out[key] = value
 
 
+# Mint-failure cooldown for GH_TOKEN injection: a failed mint must not retry
+# on every spawn while GitHub is unreachable — each retry would add a live
+# HTTP timeout to the terminal hot path. One failure quiets the mint for the
+# cooldown window; a None result (agent simply has no App creds) is a cheap
+# .env read and never cools down.
+_GH_TOKEN_MINT_FAILURE_TS: float = 0.0
+_GH_TOKEN_MINT_COOLDOWN_SECONDS: float = 60.0
+
+
+def _inject_github_app_gh_token(env: dict) -> None:
+    """Inject a short-lived GitHub App installation token as ``GH_TOKEN``.
+
+    Tier-1 stripping removes every ambient GitHub credential from tool
+    subprocesses — deliberately: they are long-lived. But that leaves ``gh``
+    with no auth at all. git is covered by the ``github_app_token`` credential
+    helper, which mints per operation; ``gh`` has no credential-helper concept
+    and falls back to a ``hosts.yml`` written once at container boot, whose
+    App token dies within the hour. Mirror the git path at the env boundary:
+    mint (cache-first — at most one live mint per ~50 min) and hand the token
+    to the subprocess as ``GH_TOKEN``, which ``gh`` prefers over ``hosts.yml``.
+
+    Ordering contract: call AFTER ``apply_subprocess_home_env`` (HOME is final
+    then) and after the strip passes (an explicit force-passed ``GH_TOKEN``
+    must win). Fail-soft: no App creds → no injection; mint failure → cooldown.
+    Opt out with ``HERMES_GH_TOKEN_INJECT=off``.
+    """
+    global _GH_TOKEN_MINT_FAILURE_TS
+    if env.get("GH_TOKEN"):
+        return
+    if os.environ.get("HERMES_GH_TOKEN_INJECT", "").strip().lower() in (
+        "0", "off", "false", "no",
+    ):
+        return
+    if time.time() - _GH_TOKEN_MINT_FAILURE_TS < _GH_TOKEN_MINT_COOLDOWN_SECONDS:
+        return
+    home = env.get("HOME")
+    if not home:
+        return
+    try:
+        detail = _github_app_token.get_installation_token_detail(Path(home).parent)
+    except Exception:
+        _GH_TOKEN_MINT_FAILURE_TS = time.time()
+        return
+    if not detail:
+        return
+    env["GH_TOKEN"] = detail.token
+    try:
+        _git_credentials_boot.refresh_gh_hosts(Path(home), detail.token, detail.expires_at)
+    except Exception:
+        pass  # the env var is the load-bearing path; the file is belt-and-braces
+
+
 def _finalize_child_env(env: dict) -> dict:
     """Guards shared by every spawn surface: profile-home propagation, session-context
     bridging, Hermes-owned PYTHONPATH + venv-marker strip, MSYS defaults, delegate_task
     Kanban scrub. Returns the (possibly new) dict."""
     _apply_profile_home(env)
+    # Fork #106: after HOME is final and the strips have run, hand `gh` a short-lived
+    # App installation token in place of the stripped long-lived credentials.
+    _inject_github_app_gh_token(env)
     _inject_session_context_env(env)
     _strip_hermes_owned_pythonpath_and_runtime_markers(env)
     strip_supervised_process_identity(env)

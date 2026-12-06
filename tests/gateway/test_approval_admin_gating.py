@@ -83,7 +83,7 @@ def _make_runner():
 
 
 def _clear_approval_state():
-    from tools import approval as mod
+    import approval.gate as mod
     mod._gateway_queues.clear()
     mod._gateway_notify_cbs.clear()
     mod._session_approved.clear()
@@ -104,8 +104,8 @@ class TestApproveAdminGating:
     @pytest.mark.asyncio
     async def test_non_admin_blocked_when_admin_only_true(self):
         """A non-admin user gets the denial message."""
-        from tools.approval import _gateway_queues
-        from tools.approval_gateway_wait import _ApprovalEntry
+        from approval.gate import _gateway_queues
+        from approval.gateway_wait import _ApprovalEntry
 
         runner = _make_runner()
         source = _make_source(user_id="nonadmin")
@@ -114,7 +114,7 @@ class TestApproveAdminGating:
         entry = _ApprovalEntry({"command": "rm -rf /"})
         _gateway_queues[session_key] = [entry]
 
-        with patch("tools.approval_context._get_approval_config", return_value={"admin_only": True}):
+        with patch("approval.context._get_approval_config", return_value={"admin_only": True}):
             with patch("gateway.slash_access.policy_for_source", return_value=_ADMIN_POLICY):
                 result = await runner._handle_approve_command(
                     _make_event("/approve", user_id="nonadmin")
@@ -126,8 +126,8 @@ class TestApproveAdminGating:
     @pytest.mark.asyncio
     async def test_admin_allowed_when_admin_only_true(self):
         """An admin user can still approve."""
-        from tools.approval import _gateway_queues
-        from tools.approval_gateway_wait import _ApprovalEntry
+        from approval.gate import _gateway_queues
+        from approval.gateway_wait import _ApprovalEntry
 
         runner = _make_runner()
         source = _make_source(user_id="admin1")
@@ -136,7 +136,7 @@ class TestApproveAdminGating:
         entry = _ApprovalEntry({"command": "test"})
         _gateway_queues[session_key] = [entry]
 
-        with patch("tools.approval_context._get_approval_config", return_value={"admin_only": True}):
+        with patch("approval.context._get_approval_config", return_value={"admin_only": True}):
             with patch("gateway.slash_access.policy_for_source", return_value=_ADMIN_POLICY):
                 result = await runner._handle_approve_command(
                     _make_event("/approve", user_id="admin1")
@@ -148,8 +148,8 @@ class TestApproveAdminGating:
     @pytest.mark.asyncio
     async def test_anyone_allowed_when_admin_only_false(self):
         """When admin_only is False, any authorized user can approve."""
-        from tools.approval import _gateway_queues
-        from tools.approval_gateway_wait import _ApprovalEntry
+        from approval.gate import _gateway_queues
+        from approval.gateway_wait import _ApprovalEntry
 
         runner = _make_runner()
         source = _make_source(user_id="nonadmin")
@@ -158,7 +158,7 @@ class TestApproveAdminGating:
         entry = _ApprovalEntry({"command": "test"})
         _gateway_queues[session_key] = [entry]
 
-        with patch("tools.approval_context._get_approval_config", return_value={"admin_only": False}):
+        with patch("approval.context._get_approval_config", return_value={"admin_only": False}):
             result = await runner._handle_approve_command(
                 _make_event("/approve", user_id="nonadmin")
             )
@@ -172,8 +172,8 @@ class TestApproveAdminGating:
         falls back to "approved = admin": the individual (DM) allowlist decides.
         A non-allowlisted user is denied — previously this path treated everyone
         as admin (the bug). An allowlisted user is admitted."""
-        from tools.approval import _gateway_queues
-        from tools.approval_gateway_wait import _ApprovalEntry
+        from approval.gate import _gateway_queues
+        from approval.gateway_wait import _ApprovalEntry
 
         runner = _make_runner()
         runner._is_individual_allowlisted = lambda source: source.user_id == "approved_user"
@@ -183,7 +183,7 @@ class TestApproveAdminGating:
         blocked_key = runner._session_key_for_source(blocked_src)
         blocked_entry = _ApprovalEntry({"command": "test"})
         _gateway_queues[blocked_key] = [blocked_entry]
-        with patch("tools.approval_context._get_approval_config", return_value={"admin_only": True}):
+        with patch("approval.context._get_approval_config", return_value={"admin_only": True}):
             with patch("gateway.slash_access.policy_for_source", return_value=_DISABLED_POLICY):
                 blocked = await runner._handle_approve_command(
                     _make_event("/approve", user_id="anyone")
@@ -196,7 +196,7 @@ class TestApproveAdminGating:
         ok_key = runner._session_key_for_source(ok_src)
         ok_entry = _ApprovalEntry({"command": "test"})
         _gateway_queues[ok_key] = [ok_entry]
-        with patch("tools.approval_context._get_approval_config", return_value={"admin_only": True}):
+        with patch("approval.context._get_approval_config", return_value={"admin_only": True}):
             with patch("gateway.slash_access.policy_for_source", return_value=_DISABLED_POLICY):
                 ok = await runner._handle_approve_command(
                     _make_event("/approve", user_id="approved_user")
@@ -218,8 +218,8 @@ class TestDenyAdminGating:
 
     @pytest.mark.asyncio
     async def test_non_admin_blocked_when_admin_only_true(self):
-        from tools.approval import _gateway_queues
-        from tools.approval_gateway_wait import _ApprovalEntry
+        from approval.gate import _gateway_queues
+        from approval.gateway_wait import _ApprovalEntry
 
         runner = _make_runner()
         source = _make_source(user_id="nonadmin")
@@ -228,7 +228,7 @@ class TestDenyAdminGating:
         entry = _ApprovalEntry({"command": "rm -rf /"})
         _gateway_queues[session_key] = [entry]
 
-        with patch("tools.approval_context._get_approval_config", return_value={"admin_only": True}):
+        with patch("approval.context._get_approval_config", return_value={"admin_only": True}):
             with patch("gateway.slash_access.policy_for_source", return_value=_ADMIN_POLICY):
                 result = await runner._handle_deny_command(
                     _make_event("/deny", user_id="nonadmin")
@@ -239,8 +239,8 @@ class TestDenyAdminGating:
 
     @pytest.mark.asyncio
     async def test_admin_can_deny(self):
-        from tools.approval import _gateway_queues
-        from tools.approval_gateway_wait import _ApprovalEntry
+        from approval.gate import _gateway_queues
+        from approval.gateway_wait import _ApprovalEntry
 
         runner = _make_runner()
         source = _make_source(user_id="admin1")
@@ -249,7 +249,7 @@ class TestDenyAdminGating:
         entry = _ApprovalEntry({"command": "test"})
         _gateway_queues[session_key] = [entry]
 
-        with patch("tools.approval_context._get_approval_config", return_value={"admin_only": True}):
+        with patch("approval.context._get_approval_config", return_value={"admin_only": True}):
             with patch("gateway.slash_access.policy_for_source", return_value=_ADMIN_POLICY):
                 result = await runner._handle_deny_command(
                     _make_event("/deny", user_id="admin1")
@@ -261,8 +261,8 @@ class TestDenyAdminGating:
 
     @pytest.mark.asyncio
     async def test_anyone_can_deny_when_admin_only_false(self):
-        from tools.approval import _gateway_queues
-        from tools.approval_gateway_wait import _ApprovalEntry
+        from approval.gate import _gateway_queues
+        from approval.gateway_wait import _ApprovalEntry
 
         runner = _make_runner()
         source = _make_source(user_id="nonadmin")
@@ -271,7 +271,7 @@ class TestDenyAdminGating:
         entry = _ApprovalEntry({"command": "test"})
         _gateway_queues[session_key] = [entry]
 
-        with patch("tools.approval_context._get_approval_config", return_value={"admin_only": False}):
+        with patch("approval.context._get_approval_config", return_value={"admin_only": False}):
             result = await runner._handle_deny_command(
                 _make_event("/deny", user_id="nonadmin")
             )
@@ -344,7 +344,7 @@ class TestTelegramCallbackAdminGating:
         context = MagicMock()
 
         with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False):
-            with patch("tools.approval_context._get_approval_config", return_value={"admin_only": True}):
+            with patch("approval.context._get_approval_config", return_value={"admin_only": True}):
                 with patch.object(adapter, "_is_user_admin", return_value=False):
                     await adapter._handle_callback_query(update, context)
 
@@ -377,9 +377,9 @@ class TestTelegramCallbackAdminGating:
         context = MagicMock()
 
         with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False):
-            with patch("tools.approval_context._get_approval_config", return_value={"admin_only": True}):
+            with patch("approval.context._get_approval_config", return_value={"admin_only": True}):
                 with patch.object(adapter, "_is_user_admin", return_value=True):
-                    with patch("tools.approval.resolve_gateway_approval", return_value=1):
+                    with patch("approval.gate.resolve_gateway_approval", return_value=1):
                         await adapter._handle_callback_query(update, context)
 
         # Should have been resolved — state consumed
@@ -408,8 +408,8 @@ class TestTelegramCallbackAdminGating:
         context = MagicMock()
 
         with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False):
-            with patch("tools.approval_context._get_approval_config", return_value={"admin_only": False}):
-                with patch("tools.approval.resolve_gateway_approval", return_value=1):
+            with patch("approval.context._get_approval_config", return_value={"admin_only": False}):
+                with patch("approval.gate.resolve_gateway_approval", return_value=1):
                     await adapter._handle_callback_query(update, context)
 
         # Should have been resolved — no admin block
@@ -440,9 +440,9 @@ class TestTelegramCallbackAdminGating:
         context = MagicMock()
 
         with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False):
-            with patch("tools.approval_context._get_approval_config", return_value={"admin_only": True}):
+            with patch("approval.context._get_approval_config", return_value={"admin_only": True}):
                 with patch.object(adapter, "_is_user_admin", side_effect=RuntimeError("boom")):
-                    with patch("tools.approval.resolve_gateway_approval", return_value=1):
+                    with patch("approval.gate.resolve_gateway_approval", return_value=1):
                         await adapter._handle_callback_query(update, context)
 
         # Denied — state NOT consumed, denial surfaced.

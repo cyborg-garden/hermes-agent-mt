@@ -58,6 +58,15 @@ def _default_home() -> str:
     return str(get_process_hermes_home())
 
 
+def _agent_home(agent: Any) -> str:
+    """The calling agent's OWN home (its store's profile), not ambient env."""
+    with contextlib.suppress(Exception):
+        persistence = getattr(agent, "persistence", None)
+        if persistence is not None:
+            return str(persistence.scope.profile_dir)
+    return _default_home()
+
+
 def _resolve_local_name(target: str, roster: list[str], root: Path | None = None) -> Optional[str]:
     """Map a target to a local profile FOLDER id: 'hermes' → 'default' unless a real 'hermes'
     profile holds that handle (``_profile_for_handle``); an exact folder id

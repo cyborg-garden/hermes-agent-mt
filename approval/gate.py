@@ -317,7 +317,8 @@ def list_blocking_session_keys(scope_prefix: str = "", exclude: str = "") -> lis
 
 def resolve_gateway_approval_in_scope(scope_prefix: str, choice: str,
                                       resolve_all: bool = False,
-                                      exclude: str = "") -> int:
+                                      exclude: str = "",
+                                      reason: Optional[str] = None) -> int:
     """Resolve blocking approvals across sibling sessions sharing a chat scope.
 
     ``group_sessions_per_user`` keys a dangerous-command approval to the
@@ -337,9 +338,9 @@ def resolve_gateway_approval_in_scope(scope_prefix: str, choice: str,
     if resolve_all:
         total = 0
         for k in keys:
-            total += resolve_gateway_approval(k, choice, resolve_all=True)
+            total += resolve_gateway_approval(k, choice, resolve_all=True, reason=reason)
         return total
-    return resolve_gateway_approval(keys[0], choice, resolve_all=False)
+    return resolve_gateway_approval(keys[0], choice, resolve_all=False, reason=reason)
 
 
 def pending_gateway_approval_count() -> int:

@@ -116,7 +116,7 @@ def _home(tmp_path, monkeypatch, delegation=None):
 
 
 def test_delegate_task_routes_each_child_by_task(tmp_path, monkeypatch):
-    from tools import delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     built, children = [], []
 
@@ -178,7 +178,7 @@ def _cheap_parent(**extra):
 
 
 def _spawn_from(tmp_path, monkeypatch, parent, tasks, delegation):
-    from tools import delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     built, children = [], []
 
@@ -265,7 +265,7 @@ def test_cheap_routed_parent_resolves_its_primary_for_an_unpinned_child(monkeypa
     through the delegation config. Both branches call the resolver in its owning module."""
     from types import SimpleNamespace
 
-    from tools import delegate_tool, delegate_tool_config
+    import agent.subagents.spawn as delegate_tool; import agent.subagents.config as delegate_tool_config
 
     seen = []
 

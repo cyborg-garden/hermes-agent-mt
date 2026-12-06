@@ -225,8 +225,8 @@ class TestTelegramApprovalCallback:
         query.from_user.id = "12345"
 
         with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False):
-            with patch("tools.approval_context._get_approval_config", return_value={"admin_only": False}):
-                with patch("tools.approval.resolve_gateway_approval", return_value=1) as mock_resolve:
+            with patch("approval.context._get_approval_config", return_value={"admin_only": False}):
+                with patch("approval.gate.resolve_gateway_approval", return_value=1) as mock_resolve:
                     await adapter._handle_callback_query(update, context)
 
         mock_resolve.assert_called_once_with("agent:main:telegram:group:12345:99", "once", request_id="req-1")
@@ -293,8 +293,8 @@ class TestTelegramApprovalCallback:
         context = MagicMock()
 
         with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False):
-            with patch("tools.approval_context._get_approval_config", return_value={"admin_only": False}):
-                with patch("tools.approval.resolve_gateway_approval", return_value=0):
+            with patch("approval.context._get_approval_config", return_value={"admin_only": False}):
+                with patch("approval.gate.resolve_gateway_approval", return_value=0):
                     await adapter._handle_callback_query(update, context)
 
         assert "12345" in adapter._typing_paused
@@ -348,8 +348,8 @@ class TestTelegramApprovalCallback:
         query.from_user.id = "12345"
 
         with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False):
-            with patch("tools.approval_context._get_approval_config", return_value={"admin_only": False}):
-                with patch("tools.approval.resolve_gateway_approval", return_value=1) as mock_resolve:
+            with patch("approval.context._get_approval_config", return_value={"admin_only": False}):
+                with patch("approval.gate.resolve_gateway_approval", return_value=1) as mock_resolve:
                     await adapter._handle_callback_query(update, context)
 
         mock_resolve.assert_called_once_with("some-session", "deny", request_id="req-2")
@@ -378,7 +378,7 @@ class TestTelegramApprovalCallback:
         update.callback_query = query
         context = MagicMock()
 
-        with patch("tools.approval.resolve_gateway_approval") as mock_resolve:
+        with patch("approval.gate.resolve_gateway_approval") as mock_resolve:
             await adapter._handle_callback_query(update, context)
 
         mock_resolve.assert_not_called()
@@ -411,8 +411,8 @@ class TestTelegramApprovalCallback:
         query.from_user.id = "12345"
 
         with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False):
-            with patch("tools.approval_context._get_approval_config", return_value={"admin_only": False}):
-                with patch("tools.approval.resolve_gateway_approval") as mock_resolve:
+            with patch("approval.context._get_approval_config", return_value={"admin_only": False}):
+                with patch("approval.gate.resolve_gateway_approval") as mock_resolve:
                     await adapter._handle_callback_query(update, context)
 
         # Should NOT resolve — already handled
@@ -438,7 +438,7 @@ class TestTelegramApprovalCallback:
 
         # Model picker callback should be handled (not crash)
         # We just verify it doesn't try to resolve an approval
-        with patch("tools.approval.resolve_gateway_approval") as mock_resolve:
+        with patch("approval.gate.resolve_gateway_approval") as mock_resolve:
             with patch.object(adapter, "_handle_model_picker_callback", new_callable=AsyncMock):
                 await adapter._handle_callback_query(update, context)
 

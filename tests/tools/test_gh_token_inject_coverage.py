@@ -23,7 +23,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-import tools.environments.local as local_mod
+import terminal_backends.local as local_mod
 
 HOME_FINALIZER = "apply_subprocess_home_env"
 INJECTOR = "_inject_github_app_gh_token"

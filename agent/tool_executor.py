@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- upstream v0.23.6 added connector-batch and bridge-tool dispatch paths; offset pending a package split
 """Tool-call execution: sequential and concurrent dispatch, extracted from AIAgent.
 
 Functions take the parent ``AIAgent`` first; ``run_agent`` keeps thin wrappers and is

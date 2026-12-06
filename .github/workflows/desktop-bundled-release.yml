@@ -2500,18 +2500,6 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           filter: blob:none
-      - name: Publish the post-build commit receipt
-        env:
-          BUILD_COMMIT: ${{ needs.validate.outputs.sha }}
-          TAG: ''
-          RELEASE_PHASE: ''
-          UPLOAD_RELEASE: 'false'
-          TERMUX_UPGRADE_FROM_TAG: ''
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          BUNDLE_ENV_JSON: ${{ inputs.bundle_env }}
-          RELEASE_NEEDS: ${{ toJSON(needs) }}
-          GH_TOKEN: ${{ github.token }}
-        run: python -m scripts.releases.commit_build receipt
 
   stable-publish:
     name: Verify published candidate files

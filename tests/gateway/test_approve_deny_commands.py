@@ -488,8 +488,8 @@ class TestCrossSessionAdminApproval:
     async def test_admin_approve_clears_other_participants_pending(self):
         """Admin /approve resolves a pending approval bound to another user's
         per-user session in the same group."""
-        from tools.approval import _gateway_queues
-        from tools.approval_gateway_wait import _ApprovalEntry
+        from approval.gate import _gateway_queues
+        from approval.gateway_wait import _ApprovalEntry
 
         runner = self._runner_with_admin("u_admin")
 
@@ -515,8 +515,8 @@ class TestCrossSessionAdminApproval:
     async def test_nonadmin_cannot_cross_approve(self):
         """A non-admin must NOT be able to clear another participant's pending
         approval — admin-only gating still applies to cross-session resolves."""
-        from tools.approval import _gateway_queues
-        from tools.approval_gateway_wait import _ApprovalEntry
+        from approval.gate import _gateway_queues
+        from approval.gateway_wait import _ApprovalEntry
 
         runner = self._runner_with_admin("u_admin")
 
@@ -540,8 +540,8 @@ class TestCrossSessionAdminApproval:
     async def test_admin_deny_clears_other_participants_pending(self):
         """Admin /deny must also resolve another participant's stuck pending
         approval — otherwise a non-admin-triggered command can only time out."""
-        from tools.approval import _gateway_queues
-        from tools.approval_gateway_wait import _ApprovalEntry
+        from approval.gate import _gateway_queues
+        from approval.gateway_wait import _ApprovalEntry
 
         runner = self._runner_with_admin("u_admin")
 
@@ -610,8 +610,8 @@ class TestApprovalUsesDmAllowlist:
         """A group-only user (not in the DM allowlist) cannot /approve — even a
         command pending in their OWN session. Without the allowlist fallback the
         empty config list would treat everyone as admin and let this through."""
-        from tools.approval import _gateway_queues
-        from tools.approval_gateway_wait import _ApprovalEntry
+        from approval.gate import _gateway_queues
+        from approval.gateway_wait import _ApprovalEntry
 
         runner = self._runner()
         cam = self._group_source("u_cam")
@@ -631,8 +631,8 @@ class TestApprovalUsesDmAllowlist:
         """A user in the individual (DM) allowlist can /approve (and clears a
         sibling per-user session via the cross-session resolver), even when the
         /approve arrives from a group."""
-        from tools.approval import _gateway_queues
-        from tools.approval_gateway_wait import _ApprovalEntry
+        from approval.gate import _gateway_queues
+        from approval.gateway_wait import _ApprovalEntry
 
         runner = self._runner()
         cam = self._group_source("u_cam")
@@ -650,8 +650,8 @@ class TestApprovalUsesDmAllowlist:
     @pytest.mark.asyncio
     async def test_group_only_user_deny_rejected(self):
         """Same gate applies to /deny."""
-        from tools.approval import _gateway_queues
-        from tools.approval_gateway_wait import _ApprovalEntry
+        from approval.gate import _gateway_queues
+        from approval.gateway_wait import _ApprovalEntry
 
         runner = self._runner()
         cam = self._group_source("u_cam")
@@ -672,8 +672,8 @@ class TestApprovalUsesDmAllowlist:
         (approvals.admin_only = False), the gate is skipped entirely and any
         participant may /approve — the HSM setting still governs on/off,
         independent of the allowlist."""
-        from tools.approval import _gateway_queues
-        from tools.approval_gateway_wait import _ApprovalEntry
+        from approval.gate import _gateway_queues
+        from approval.gateway_wait import _ApprovalEntry
 
         runner = self._runner()  # u_cam is NOT in the DM allowlist
         cam = self._group_source("u_cam")
@@ -681,7 +681,7 @@ class TestApprovalUsesDmAllowlist:
         entry = _ApprovalEntry({"command": "ffprobe x", "description": "scan"})
         _gateway_queues[key] = [entry]
 
-        with patch("tools.approval_context._get_approval_config", return_value={"admin_only": False}):
+        with patch("approval.context._get_approval_config", return_value={"admin_only": False}):
             result = await runner._handle_approve_command(
                 MessageEvent(text="/approve", source=cam, message_id="m4")
             )

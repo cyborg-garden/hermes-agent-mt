@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- upstream v0.23.6 added multi-turn compaction and tool-result scanning; offset pending a package split
 """The agent conversation loop — extracted from ``run_agent.AIAgent``.
 
 ``run_conversation(agent, ...)`` drives one user turn (model call, tool dispatch,

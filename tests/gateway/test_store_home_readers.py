@@ -88,12 +88,12 @@ def test_system_prompt_agent_home(linked):
 
 
 def test_bot_mode_dm_agent_home(linked):
-    from tools.bot_mode_dm import _agent_home
+    from bots.dm_delivery import _agent_home
     assert _agent_home(SimpleNamespace(_session_db=linked.db, persistence=linked.db)) == str(linked.home)
 
 
 def test_delegate_parent_live_home(linked):
-    from tools.delegate_tool import _parent_live_home
+    from agent.subagents.spawn import _parent_live_home
     assert _parent_live_home(SimpleNamespace(_session_db=linked.db, persistence=linked.db)) == linked.home
 
 
@@ -210,7 +210,7 @@ def test_api_live_bot_chat_owner_is_looked_up_in_the_profile_home(linked, monkey
     async def db():
         return linked.db
 
-    monkeypatch.setattr('tools.bot_live_delivery.find_canonical_live_owner', owner)
+    monkeypatch.setattr('bots.live_delivery.find_canonical_live_owner', owner)
     adapter = SimpleNamespace(gateway_runner=None, _ensure_store_async=db, _store_beside=lambda store: store)
     assert asyncio.run(APIServerAdapter._admit_to_live_bot_chat(adapter, 'sid', 'hello', None)) is None
     assert seen == [linked.home]
