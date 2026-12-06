@@ -33,6 +33,7 @@ class _Burst:
     timer: asyncio.Task | None = None
     commit: asyncio.Task | None = None
     absorbed: list = field(default_factory=list)
+    predecessor: asyncio.Task | None = None  # commit task that must finish before this burst commits
 
 
 def _kind(adapter, event):
@@ -102,7 +103,8 @@ async def dispatch_busy_burst(adapter, event, session_key):
             await asyncio.wait({previous})
         return await dispatch_shared_busy(adapter, event, session_key)
     now = time.monotonic()
-    burst = bursts[session_key] = _Burst(event, asyncio.get_running_loop().create_future(), now, now)
+    burst = bursts[session_key] = _Burst(event, asyncio.get_running_loop().create_future(), now, now,
+                                         predecessor=previous)
     _arm(adapter, session_key, burst)
     return await _accepted(adapter, burst, event)
 
@@ -140,8 +142,10 @@ def _flush(adapter, session_key, burst):
             del bursts[session_key]
         if burst.timer is not asyncio.current_task():
             burst.timer.cancel()
+        # Use the predecessor recorded at burst-creation time: the tail may have already finished
+        # and cleaned itself out of tails by the time the debounce timer fires.
         burst.commit = tails[session_key] = _track(adapter, asyncio.create_task(
-            _commit(adapter, session_key, burst, tails.get(session_key))))
+            _commit(adapter, session_key, burst, burst.predecessor or tails.get(session_key))))
         burst.commit.add_done_callback(lambda task: tails.get(session_key) is task and tails.pop(session_key))
         burst.commit.add_done_callback(partial(_settle, burst))
     return burst.commit

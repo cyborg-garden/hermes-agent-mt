@@ -29,7 +29,7 @@ jobs:
   sanitize:
     uses: cyborg-garden/swarm-map/.github/workflows/sanitization-gate.yml@sanitization-gate-v1.2.0
     with:
-      mode: ${{ github.event_name != 'pull_request' && 'full-tree' || (startsWith(github.head_ref, 'upstream-sync-') || contains(github.head_ref, '/upstream-sync-')) && 'upstream-sync' || 'pr' }}
+      mode: ${{ github.event_name != 'pull_request' && 'full-tree' || startsWith(github.head_ref, 'upstream-sync-') && 'upstream-sync' || 'pr' }}
       upstream_repo: NousResearch/hermes-agent
       upstream_ref: main
     secrets:
