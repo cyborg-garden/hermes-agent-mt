@@ -4441,7 +4441,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         if not await self._callback_authorized(query, cb, _unauthorized()):
             return
         try:
-            from tools import approval_context
+            from approval import context as approval_context
             if approval_context._get_approval_config().get("admin_only", True) and not self._is_user_admin(
                 str(getattr(query.from_user, "id", "")), chat_id=cb["chat_id"],
                 chat_type=str(cb["chat_type"]) if cb["chat_type"] is not None else None,

@@ -1316,7 +1316,7 @@ class GatewaySlashCommandsMixin(
         admin list, approver roles, else "approved = admin" — the individual allowlist) may.
         """
         from gateway.run import _is_discord_bot_sender
-        from tools.approval_context import _get_approval_config
+        from approval.context import _get_approval_config
         if _is_discord_bot_sender(source):
             return self._APPROVAL_NOT_AUTHORIZED, False
         if (_get_approval_config() or {}).get("admin_only", True):
@@ -1332,7 +1332,7 @@ class GatewaySlashCommandsMixin(
         may clear a sibling per-user session's approval in the same chat (mt #48): under
         ``group_sessions_per_user`` a pending approval is keyed to the *triggering* participant's
         session, so without this a non-admin's command can only time out."""
-        from tools.approval import has_blocking_approval, resolve_gateway_approval, resolve_gateway_approval_in_scope
+        from approval.gate import has_blocking_approval, resolve_gateway_approval, resolve_gateway_approval_in_scope
         session_key = self._session_key_for_source(event.source)
         kwargs = {"reason": reason} if choice == "deny" else {}
         if has_blocking_approval(session_key):

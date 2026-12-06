@@ -127,7 +127,7 @@ class TestConfigPassthrough:
         credential blocklist — GHSA-rhgp-j443-p4rf).
         """
         from tools.code_execution_env import _scrub_child_env
-        from tools.environments.local import _HERMES_PROVIDER_ENV_BLOCKLIST
+        from terminal_backends.local import _HERMES_PROVIDER_ENV_BLOCKLIST
 
         blocked_var = next(iter(_HERMES_PROVIDER_ENV_BLOCKLIST))
         config = {

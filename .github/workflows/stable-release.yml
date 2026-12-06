@@ -796,7 +796,7 @@ jobs:
   publication:
     name: All artifact publication succeeded
     if: always()
-    needs: [admit, acceptance, publish-docker, publish-bundles]
+    needs: [admit, acceptance, publish-docker, publish-bundles, publish-canary, publish-commit]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
