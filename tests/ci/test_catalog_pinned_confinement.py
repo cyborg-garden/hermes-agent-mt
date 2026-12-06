@@ -104,7 +104,7 @@ def synced(tmp_path, monkeypatch):
     monkeypatch.setenv("SYNC_UPSTREAM_COMMIT", git("rev-parse", "HEAD"))
     state = SimpleNamespace(root=tmp_path, validated=[], fail=False)
 
-    def validate_entry(entry, workroot):
+    def validate_entry(entry, workroot, *, core_version=None, fail_on_default_rebuild=False):
         state.validated.append(entry)
         if state.fail:
             raise gate.EntryRejected("hermes plugins validate failed")

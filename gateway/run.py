@@ -2735,6 +2735,12 @@ def _load_gateway_config(config_path: Path | None = None) -> dict:
         return {}
 
 
+def _teams_pipeline_plugin_enabled() -> bool:
+    """Return True when the standalone Teams pipeline plugin is enabled."""
+    enabled = cfg_get(_load_gateway_config(), "plugins", "enabled", default=[])
+    return isinstance(enabled, list) and ("teams_pipeline" in enabled or "teams-pipeline" in enabled)
+
+
 from gateway.session_worker_construct import checkpoint_agent_kwargs as _checkpoint_agent_kwargs
 
 

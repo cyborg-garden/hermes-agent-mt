@@ -98,6 +98,7 @@ _TOOL_MODULES: tuple[str, ...] = (
     "tools.cronjob_tools",
     "tools.delegate_task_tool",
     "tools.discord_tool",
+    "tools.document_tools",
     "tools.drive_preview_tool",
     "tools.file_tools",
     "tools.focus_pane_tool",

@@ -1049,7 +1049,11 @@ jobs:
           persist-credentials: false
 
       - name: Check out trusted channel controller
-        if: needs.validate.outputs.channel-build != ''
+        # Release candidates take the notarization preflight from here too: the
+        # admitted release commit can predate scripts/ci/check_macos_notary_auth.py.
+        if: >-
+          needs.validate.outputs.channel-build != ''
+          || (inputs.release-phase == 'candidate' && inputs.build_commit == '' && inputs.channel == '')
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -2282,11 +2286,20 @@ jobs:
         run: |
           python -m scripts.ci.python_packages ruamel.yaml==0.18.17 -- -m scripts.releases.r2 finalize --tag "$HERMES_PAYLOAD_TAG" --dir staged
 
-  termux-deb:
+  # Like the desktop native builders, Termux splits by trust branch: release/canary
+  # tags run with cache-mode: write and the APT GPG signing key; commit builds and
+  # commit/channel claims run with cache-mode: read, no cache saves, and no access
+  # to TERMUX_APT_GPG_KEY or TERMUX_APT_GPG_PASSPHRASE.
+  termux-deb-release:
     name: Build + publish the termux .deb (aarch64)
     needs: [validate]
-    if: inputs.channel == '' && inputs.disposable_channel == '' && needs.validate.outputs.termux == 'true' && (inputs.upload_release == true || inputs.release-phase == 'candidate' || inputs.build_commit != '')
-    runs-on: ubuntu-24.04-arm
+    if: >-
+      inputs.channel == '' && inputs.disposable_channel == ''
+      && needs.validate.outputs.termux == 'true'
+      && (inputs.upload_release == true || inputs.release-phase == 'candidate')
+      && inputs.build_commit == ''
+      && !startsWith(inputs.tag, 'commit.') && !startsWith(inputs.tag, 'channel.')
+    runs-on: blacksmith-4vcpu-ubuntu-2404-arm
     environment: release-signing
     cache-mode: write
     timeout-minutes: 90
@@ -2309,7 +2322,7 @@ jobs:
       CLOUDFLARE_R2_PUBLIC_URL: ${{ vars.CLOUDFLARE_R2_PUBLIC_URL }}
     steps:
       # Use the admitted commit, not a tag that can move after validation.
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
           ref: ${{ needs.validate.outputs.sha }}
           fetch-depth: 0
@@ -2442,7 +2455,6 @@ jobs:
             --out termux-build/metadata-termux-aarch64.json
           python -m scripts.releases.handoff stage --tag "${HERMES_ARCHIVE_TAG:-$HERMES_PAYLOAD_TAG}" --commit "$RELEASE_COMMIT" \
             --name termux --root termux-build --include 'deb/*.deb' --include 'apt/**/*' --include 'metadata-*.json'
-
   termux-deb-commit:
     name: Build the termux .deb (aarch64, commit)
     # Read-only cache token, no GHCR push permission, and no APT GPG signing key:
@@ -2450,26 +2462,86 @@ jobs:
     # a downloadable .deb, never a signed APT repo or shared builder image.
     needs: [validate]
     if: >-
-      inputs.build_commit == '' && inputs.upload_release == true
-      && (needs.validate.outputs.all-jobs == 'true' || needs.validate.outputs.canary-table-selected == 'true')
-    runs-on: ubuntu-latest
+      !cancelled() && needs.validate.result == 'success'
+      && inputs.channel == '' && inputs.disposable_channel == ''
+      && needs.validate.outputs.termux == 'true'
+      && (inputs.release-phase == '' || inputs.release-phase == 'candidate')
+      && (inputs.build_commit != '' || startsWith(inputs.tag, 'commit.') || startsWith(inputs.tag, 'channel.'))
+    runs-on: blacksmith-4vcpu-ubuntu-2404-arm
+    environment: release-signing
+    cache-mode: read
+    permissions:
+      contents: read
+      packages: read
+    timeout-minutes: 90
+    outputs:
+      commit-artifact-id: ${{ steps.commit_artifact.outputs.artifact-id }}
+    env:
+      HERMES_PAYLOAD_TAG: ${{ inputs.tag }}
+      HERMES_ARCHIVE_TAG: ${{ needs.validate.outputs.archive-tag }}
+      HERMES_BUILD_COMMIT: ${{ (inputs.build_commit != '' && needs.validate.outputs.channel-build == '' && needs.validate.outputs.sha) || (inputs.release-phase == 'candidate' && startsWith(inputs.tag, 'commit.') && needs.validate.outputs.sha) || '' }}
+      HERMES_RELEASE_COMMIT: ${{ inputs.release-phase != '' && needs.validate.outputs.sha || '' }}
+      LEGACY_COMMIT_BUILD: ${{ needs.validate.outputs.legacy-commit-build }}
+      CLOUDFLARE_R2_BUCKET: ${{ vars.CLOUDFLARE_R2_BUCKET }}
+      CLOUDFLARE_R2_PUBLIC_URL: ${{ vars.CLOUDFLARE_R2_PUBLIC_URL }}
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
           ref: ${{ needs.validate.outputs.sha }}
-      - name: Render the placeholder
+          fetch-depth: 1
+          filter: blob:none
+          fetch-tags: false
+          persist-credentials: false
+
+      - name: Check out controller Termux build action
+        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+        with:
+          ref: ${{ github.sha }}
+          path: .build/termux-action
+          sparse-checkout: .github/actions/build-termux-deb
+          persist-credentials: false
+
+      - name: Set up the locked build toolchain
+        id: pm
+        uses: ./.github/actions/setup-pm
+        with:
+          toolchain: python
+          packages: pnpm
+          archive-inputs: false
+          cache-python: false
+          save-tools-cache: false
+          save-node-cache: false
+
+      - name: Build the Termux payload, wheelhouse, and .deb
+        uses: ./.build/termux-action/.github/actions/build-termux-deb
+        with:
+          build-mode: commit
+          save-caches: 'false'
+          push-builder-image: 'false'
+
+      - name: Stage the commit-build deb to R2
+        # Legacy tagless commit builds stage here; commit claims stage on stage-commit-termux.
+        if: inputs.build_commit != '' && !(inputs.release-phase == 'candidate' && startsWith(inputs.tag, 'commit.'))
+        shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-          HERMES_PAYLOAD_TAG: ${{ inputs.tag }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RELEASE_COMMIT: ${{ needs.validate.outputs.sha }}
+          CLOUDFLARE_R2_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_R2_ACCOUNT_ID }}
+          CLOUDFLARE_R2_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
+          CLOUDFLARE_R2_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
         run: |
-          if ! gh release view "$HERMES_PAYLOAD_TAG" >/dev/null 2>&1; then
-            echo "::error::no release exists for $HERMES_PAYLOAD_TAG — cannot mark the builds table"
-            exit 1
-          fi
-          python3 scripts/render-builds-table.py \
-            --tag "$HERMES_PAYLOAD_TAG" --repo "$GITHUB_REPOSITORY" \
-            --pending-run-url "$RUN_URL"
+          root="$GITHUB_WORKSPACE/termux-build"
+          python -m scripts.releases.handoff stage --commit-build "$HERMES_BUILD_COMMIT" \
+            --name termux --root "$root" --include 'deb/*.deb'
+
+      - name: Upload commit claim artifacts for staging
+        id: commit_artifact
+        if: inputs.release-phase == 'candidate' && startsWith(inputs.tag, 'commit.')
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: commit-claim-termux-${{ github.run_id }}-${{ github.run_attempt }}
+          path: termux-build/deb/*.deb
+          if-no-files-found: error
+          retention-days: 7
 
   builds-table:
     name: Render the release builds table
