@@ -23,7 +23,7 @@ import pytest
 
 import pm.plugins_state as pstate
 
-_CASES = 120
+_CASES = 70  # 18 plugins × 70 cases ≈ 210s on macOS CI (300s per-file limit)
 _BUNDLED = "disk-cleanup"  # a flat bundled plugin: the key an impostor folder claims
 
 
