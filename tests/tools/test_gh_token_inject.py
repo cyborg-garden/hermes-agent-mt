@@ -31,9 +31,9 @@ from unittest.mock import patch
 
 import pytest
 
-import tools.environments.local as local_mod
+import terminal_backends.local as local_mod
 from hermes_cli.github_app_token import InstallationToken
-from tools.environments.local import (
+from terminal_backends.local import (
     _make_run_env,
     _sanitize_subprocess_env,
     hermes_subprocess_env,
@@ -165,7 +165,7 @@ class TestPrecedence:
     def test_forced_gh_token_wins_over_mint(self):
         """An operator force-passing GH_TOKEN (force prefix) is explicit
         intent — the mint must not clobber it."""
-        from tools.environments.local import _HERMES_PROVIDER_ENV_FORCE_PREFIX
+        from terminal_backends.local import _HERMES_PROVIDER_ENV_FORCE_PREFIX
 
         extra = {_HERMES_PROVIDER_ENV_FORCE_PREFIX + "GH_TOKEN": "ghp_forced"}
         with patch(MINT_TARGET, return_value=_detail()) as mint:

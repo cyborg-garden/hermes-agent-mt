@@ -30,7 +30,7 @@ import textwrap
 
 import pytest
 
-from tools.delegate_tool import (
+from agent.subagents.spawn import (
     _EMPTY_RESPONSE_SENTINEL,
     _PARTIAL_SUMMARY_MAX_CHARS,
     _salvage_partial_summary,

@@ -21,7 +21,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tools.delegate_tool import _PARTIAL_SUMMARY_TURNS, _salvage_partial_summary
+from agent.subagents.spawn import _PARTIAL_SUMMARY_TURNS, _salvage_partial_summary
 
 
 def _child(messages):

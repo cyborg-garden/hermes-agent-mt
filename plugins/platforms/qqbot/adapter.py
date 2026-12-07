@@ -700,7 +700,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     self._log_tag, session_key, event.operator_openid)
                 return
             try:
-                from tools.approval import resolve_gateway_approval_card  # lazy: keep adapter light
+                from approval.gate import resolve_gateway_approval_card  # lazy: keep adapter light
                 count = resolve_gateway_approval_card(  # refuses approve on Deny-only and a refused clicker
                     session_key, choice, approval_button_request_id(button_data),
                     actor_id=event.operator_openid, extra=self.config.extra)
