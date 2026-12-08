@@ -10,6 +10,12 @@ from tests.run_agent.test_provider_parity import _make_agent
 ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.fixture(autouse=True)
+def _fresh_zdr_state(monkeypatch):
+    from agent import openrouter_zdr
+    monkeypatch.setattr(openrouter_zdr, "_last_known", None)
+
+
 def _provider(agent):
     kwargs = agent._build_api_kwargs([{"role": "user", "content": "hi"}])
     return (kwargs.get("extra_body") or {}).get("provider") or {}
@@ -90,7 +96,6 @@ def test_real_config_file_is_read(monkeypatch, tmp_path):
     from agent import openrouter_zdr
     path = tmp_path / "config.yaml"
     monkeypatch.setattr(cfg, "get_config_path", lambda: path)
-    monkeypatch.setattr(openrouter_zdr, "_last_known", False)
     assert openrouter_zdr.config_requires_zdr() is False          # no file
     path.write_text("provider_routing:\n  zdr: true\n")
     assert openrouter_zdr.config_requires_zdr() is True
@@ -217,3 +222,78 @@ def test_auxiliary_floor_off_by_default(monkeypatch):
         base_url="https://openrouter.ai/api/v1",
     )
     assert "provider" not in (kwargs.get("extra_body") or {})
+
+
+def test_fresh_process_with_unparseable_config_still_sees_the_key(monkeypatch, tmp_path):
+    import hermes_cli.config as cfg
+    from agent import openrouter_zdr
+    path = tmp_path / "config.yaml"
+    monkeypatch.setattr(cfg, "get_config_path", lambda: path)
+    path.write_text("provider_routing:\n  zdr: true  # floor\n  bad: [unclosed\n")
+    assert openrouter_zdr.config_requires_zdr() is True
+    path.write_text("provider_routing:\n  zdr: false\n  bad: [unclosed\n")
+    assert openrouter_zdr.config_requires_zdr() is False
+    path.write_text("provider_routing:\n  bad: [unclosed\n")
+    assert openrouter_zdr.config_requires_zdr() is False
+
+
+def test_auxiliary_label_does_not_override_a_known_other_endpoint(monkeypatch):
+    _set_config(monkeypatch, {"zdr": True})
+    from agent.auxiliary_client import _build_call_kwargs
+    kwargs = _build_call_kwargs(
+        "openrouter", "some/model", [{"role": "user", "content": "hi"}],
+        base_url="http://127.0.0.1:8080/v1",
+    )
+    assert "provider" not in (kwargs.get("extra_body") or {})
+
+
+def _responses_wire_kwargs(base_url, **create_kwargs):
+    """What the auxiliary Responses adapter hands to the SDK."""
+    from types import SimpleNamespace
+    from agent.auxiliary_client import _CodexCompletionsAdapter
+
+    seen = {}
+
+    class _Stop(Exception):
+        pass
+
+    class _Responses:
+        def create(self, **kwargs):
+            seen.update(kwargs)
+            raise _Stop()
+
+    client = SimpleNamespace(responses=_Responses(), base_url=base_url)
+    with pytest.raises(Exception):
+        _CodexCompletionsAdapter(client, "openai/some-model").create(**create_kwargs)
+    assert seen, "the adapter never reached the SDK call"
+    return seen
+
+
+def test_auxiliary_responses_adapter_keeps_the_floor(monkeypatch):
+    _set_config(monkeypatch, {"zdr": True})
+    from agent.auxiliary_client import _build_call_kwargs
+    url = "https://openrouter.ai/api/v1"
+    kwargs = _build_call_kwargs(
+        "openrouter", "openai/some-model", [{"role": "user", "content": "hi"}], base_url=url,
+    )
+    wire = _responses_wire_kwargs(url, **kwargs)
+    assert wire["extra_body"]["provider"]["zdr"] is True
+
+
+def test_auxiliary_responses_adapter_unchanged_when_off(monkeypatch):
+    _set_config(monkeypatch, {})
+    from agent.auxiliary_client import _build_call_kwargs
+    url = "https://openrouter.ai/api/v1"
+    kwargs = _build_call_kwargs(
+        "openrouter", "openai/some-model", [{"role": "user", "content": "hi"}], base_url=url,
+    )
+    assert "provider" not in (_responses_wire_kwargs(url, **kwargs).get("extra_body") or {})
+
+
+def test_auxiliary_responses_adapter_sends_no_routing_to_other_hosts():
+    wire = _responses_wire_kwargs(
+        "https://chatgpt.com/backend-api/codex",
+        messages=[{"role": "user", "content": "hi"}],
+        extra_body={"provider": {"zdr": True}},
+    )
+    assert "provider" not in (wire.get("extra_body") or {})

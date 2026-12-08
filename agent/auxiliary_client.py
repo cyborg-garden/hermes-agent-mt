@@ -1048,6 +1048,18 @@ class _CodexCompletionsAdapter:
             if converted:
                 resp_kwargs["tools"] = converted
 
+        # OpenRouter serves the Responses API too and reads routing from a
+        # top-level ``provider`` object. Carry it over so preferences set on
+        # the chat-shaped kwargs (the zero-data-retention floor among them)
+        # survive the translation.
+        _routing = extra_body.get("provider") if isinstance(extra_body, dict) else None
+        if isinstance(_routing, dict) and _routing and is_openrouter_base_url(
+            getattr(self._client, "base_url", "")
+        ):
+            _resp_extra = dict(resp_kwargs.get("extra_body") or {})
+            _resp_extra["provider"] = dict(_routing)
+            resp_kwargs["extra_body"] = _resp_extra
+
         # Stable prompt-cache routing for the Codex/Responses aux path, mirroring
         # the main transport (agent/transports/codex.py::build_kwargs, which sets
         # prompt_cache_key = _content_cache_key(instructions, tools)). Without
@@ -6837,7 +6849,13 @@ def _build_call_kwargs(
         kwargs["extra_body"] = merged_extra
     # Auxiliary calls carry conversation content (compaction ships the
     # transcript), so the zero-data-retention floor applies to them too.
-    _aux_is_or = str(provider or "").strip().lower() == "openrouter" or is_openrouter_base_url(base_url)
+    # A known endpoint decides; the provider label is used only when no
+    # endpoint was resolved, so a fallback to another host is left alone.
+    _aux_is_or = (
+        is_openrouter_base_url(base_url)
+        if base_url
+        else str(provider or "").strip().lower() == "openrouter"
+    )
     apply_zdr_floor(kwargs, is_openrouter=_aux_is_or)
 
     # Native Anthropic Messages adapters do not consume ``extra_body``. Carry

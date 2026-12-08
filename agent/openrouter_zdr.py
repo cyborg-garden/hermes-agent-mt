@@ -11,6 +11,7 @@ retention to the account setting and can never loosen it.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -20,7 +21,17 @@ _FALSE = {"false", "no", "off", "0", ""}
 _warned: set = set()
 # Last value read from a config that parsed. Used when the file is present
 # but unreadable (mid-write, bad YAML) so a transient read cannot lift the floor.
-_last_known: bool = False
+_last_known: Optional[bool] = None
+_ZDR_LINE = re.compile(r"^[ \t]+zdr[ \t]*:[ \t]*([^#\n]*)", re.MULTILINE)
+
+
+def _scan_unparsed(path) -> bool:
+    """Best-effort read of the key from a file that would not parse."""
+    try:
+        match = _ZDR_LINE.search(path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return False
+    return coerce_zdr(match.group(1).strip().strip("'\"")) if match else False
 
 
 def coerce_zdr(value: Any) -> bool:
@@ -56,11 +67,14 @@ def config_requires_zdr() -> bool:
         if not raw:
             # read_raw_config returns {} for a missing file and for one that
             # failed to parse. Only a missing or empty file means "not set".
+            path = get_config_path()
             try:
-                unreadable = get_config_path().stat().st_size > 0
+                unreadable = path.stat().st_size > 0
             except OSError:
                 unreadable = False
             if unreadable:
+                if _last_known is None:
+                    return _scan_unparsed(path)
                 return _last_known
             _last_known = False
             return False
@@ -70,7 +84,7 @@ def config_requires_zdr() -> bool:
         return value
     except Exception as exc:
         logger.warning("provider_routing.zdr lookup failed, keeping last value: %s", exc)
-        return _last_known
+        return bool(_last_known)
 
 
 def is_openrouter_base_url(base_url: Any) -> bool:
