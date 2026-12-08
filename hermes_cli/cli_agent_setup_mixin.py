@@ -377,6 +377,7 @@ class CLIAgentSetupMixin:
                 provider_sort=self._provider_sort,
                 provider_require_parameters=self._provider_require_params,
                 provider_data_collection=self._provider_data_collection,
+                provider_zdr=getattr(self, "_provider_zdr", False),
                 openrouter_min_coding_score=self._openrouter_min_coding_score,
                 session_id=self.session_id,
                 platform="cli",
