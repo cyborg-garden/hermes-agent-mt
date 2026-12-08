@@ -33,6 +33,7 @@ from agent.error_classifier import FailoverReason
 from agent.errors import EmptyStreamError
 from agent.gemini_native_adapter import is_native_gemini_base_url
 from agent.model_metadata import is_local_endpoint
+from agent.openrouter_zdr import apply_zdr_floor, config_requires_zdr
 from agent.message_sanitization import (
     _sanitize_surrogates,
     _repair_tool_call_arguments,
@@ -193,7 +194,7 @@ def _provider_preferences_for_agent(agent) -> Dict[str, Any]:
         preferences["data_collection"] = agent.provider_data_collection
     # OpenRouter only tightens on this field: a request can add zero data
     # retention to the account setting, never loosen it.
-    if getattr(agent, "provider_zdr", False) is True:
+    if getattr(agent, "provider_zdr", False) is True or config_requires_zdr():
         preferences["zdr"] = True
     return preferences
 
@@ -864,8 +865,23 @@ def interruptible_api_call(agent, api_kwargs: dict):
 
 
 
+_NON_CHAT_API_MODES = frozenset({"anthropic_messages", "bedrock_converse", "codex_responses"})
+
+
 def build_api_kwargs(agent, api_messages: list) -> dict:
     """Build the keyword arguments dict for the active API mode."""
+    api_kwargs = _build_api_kwargs_for_mode(agent, api_messages)
+    if agent.api_mode in _NON_CHAT_API_MODES:
+        return api_kwargs
+    # Applied last so a per-turn extra_body override cannot drop it.
+    return apply_zdr_floor(
+        api_kwargs,
+        is_openrouter=bool(agent._is_openrouter_url()),
+        required=(getattr(agent, "provider_zdr", False) is True) or None,
+    )
+
+
+def _build_api_kwargs_for_mode(agent, api_messages: list) -> dict:
     tools_for_api = agent.tools
 
     if agent.api_mode == "anthropic_messages":
