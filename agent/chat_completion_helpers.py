@@ -191,6 +191,10 @@ def _provider_preferences_for_agent(agent) -> Dict[str, Any]:
         preferences["require_parameters"] = True
     if agent.provider_data_collection:
         preferences["data_collection"] = agent.provider_data_collection
+    # OpenRouter only tightens on this field: a request can add zero data
+    # retention to the account setting, never loosen it.
+    if getattr(agent, "provider_zdr", False) is True:
+        preferences["zdr"] = True
     return preferences
 
 

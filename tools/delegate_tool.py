@@ -1363,6 +1363,9 @@ def _build_child_agent(
     child_provider_data_collection = getattr(
         parent_agent, "provider_data_collection", None
     ) or ""
+    # Zero data retention is a privacy floor, not a routing preference: it
+    # stays inherited when the provider is overridden (a no-op off OpenRouter).
+    child_provider_zdr = getattr(parent_agent, "provider_zdr", False) is True
     child_openrouter_min_coding_score = getattr(parent_agent, "openrouter_min_coding_score", None)
     if override_provider:
         child_providers_allowed = None
@@ -1415,6 +1418,7 @@ def _build_child_agent(
         provider_sort=child_provider_sort,
         provider_require_parameters=child_provider_require_parameters,
         provider_data_collection=child_provider_data_collection,
+        provider_zdr=child_provider_zdr,
         request_overrides=(
             dict(override_request_overrides or {})
             if override_provider
