@@ -41,7 +41,63 @@ def test_zdr_not_sent_off_openrouter(monkeypatch):
                         base_url="https://chatgpt.com/backend-api/codex")
     agent.provider_zdr = True
     kwargs = agent._build_api_kwargs([{"role": "user", "content": "hi"}])
-    assert "extra_body" not in kwargs
+    assert "provider" not in (kwargs.get("extra_body") or {})
+
+
+def test_zdr_not_sent_to_other_chat_endpoints(monkeypatch):
+    _set_config(monkeypatch, {"zdr": True})
+    agent = _make_agent(monkeypatch, "custom", base_url="https://example.invalid/v1")
+    assert "zdr" not in _provider(agent)
+
+
+def test_zdr_sent_on_responses_api_over_openrouter(monkeypatch):
+    """Some models on OpenRouter are upgraded to the Responses wire format."""
+    _set_config(monkeypatch, {"zdr": True})
+    agent = _make_agent(monkeypatch, "openrouter", api_mode="codex_responses",
+                        base_url="https://openrouter.ai/api/v1")
+    kwargs = agent._build_api_kwargs([{"role": "user", "content": "hi"}])
+    assert kwargs["extra_body"]["provider"]["zdr"] is True
+
+
+def test_floor_holds_for_openrouter_provider_behind_a_proxy_url(monkeypatch):
+    _set_config(monkeypatch, {"zdr": True})
+    agent = _make_agent(monkeypatch, "openrouter", base_url="https://proxy.example.invalid/v1")
+    agent.request_overrides = {"extra_body": {"provider": {"sort": "price"}}}
+    assert _provider(agent)["zdr"] is True
+
+
+def test_summary_preferences_carry_the_floor(monkeypatch):
+    """The iteration-limit summary builds its body from these preferences."""
+    from agent.chat_completion_helpers import _provider_preferences_for_agent
+    _set_config(monkeypatch, {"zdr": True})
+    agent = _make_agent(monkeypatch, "openrouter")
+    assert _provider_preferences_for_agent(agent)["zdr"] is True
+
+
+def test_default_off_body_is_unchanged(monkeypatch):
+    agent = _make_agent(monkeypatch, "openrouter")
+    agent.providers_ignored = ["relace"]
+    before = agent._build_api_kwargs([{"role": "user", "content": "hi"}])
+    _set_config(monkeypatch, {"zdr": True})
+    after = agent._build_api_kwargs([{"role": "user", "content": "hi"}])
+    after["extra_body"]["provider"].pop("zdr")
+    assert before["extra_body"] == after["extra_body"]
+    assert before["extra_body"]["provider"] == {"ignore": ["relace"]}
+
+
+def test_real_config_file_is_read(monkeypatch, tmp_path):
+    import hermes_cli.config as cfg
+    from agent import openrouter_zdr
+    path = tmp_path / "config.yaml"
+    monkeypatch.setattr(cfg, "get_config_path", lambda: path)
+    monkeypatch.setattr(openrouter_zdr, "_last_known", False)
+    assert openrouter_zdr.config_requires_zdr() is False          # no file
+    path.write_text("provider_routing:\n  zdr: true\n")
+    assert openrouter_zdr.config_requires_zdr() is True
+    path.write_text("provider_routing:\n  zdr: true\n  bad: [unclosed\n")
+    assert openrouter_zdr.config_requires_zdr() is True           # unparseable keeps last
+    path.write_text("provider_routing:\n  ignore: [relace]\n# pad\n")
+    assert openrouter_zdr.config_requires_zdr() is False          # explicitly not set
 
 
 # Every place that builds an agent from provider_routing must carry zdr too.

@@ -18,6 +18,9 @@ logger = logging.getLogger(__name__)
 _TRUE = {"true", "yes", "on", "1"}
 _FALSE = {"false", "no", "off", "0", ""}
 _warned: set = set()
+# Last value read from a config that parsed. Used when the file is present
+# but unreadable (mid-write, bad YAML) so a transient read cannot lift the floor.
+_last_known: bool = False
 
 
 def coerce_zdr(value: Any) -> bool:
@@ -45,16 +48,29 @@ def coerce_zdr(value: Any) -> bool:
 
 def config_requires_zdr() -> bool:
     """True when config.yaml sets ``provider_routing.zdr``."""
+    global _last_known
     try:
-        from hermes_cli.config import read_raw_config
+        from hermes_cli.config import get_config_path, read_raw_config
 
-        routing = (read_raw_config() or {}).get("provider_routing") or {}
-        if not isinstance(routing, dict):
+        raw = read_raw_config()
+        if not raw:
+            # read_raw_config returns {} for a missing file and for one that
+            # failed to parse. Only a missing or empty file means "not set".
+            try:
+                unreadable = get_config_path().stat().st_size > 0
+            except OSError:
+                unreadable = False
+            if unreadable:
+                return _last_known
+            _last_known = False
             return False
-        return coerce_zdr(routing.get("zdr"))
-    except Exception as exc:  # config unreadable: nothing to enforce from
-        logger.debug("provider_routing.zdr lookup failed: %s", exc)
-        return False
+        routing = raw.get("provider_routing") or {}
+        value = coerce_zdr(routing.get("zdr")) if isinstance(routing, dict) else False
+        _last_known = value
+        return value
+    except Exception as exc:
+        logger.warning("provider_routing.zdr lookup failed, keeping last value: %s", exc)
+        return _last_known
 
 
 def is_openrouter_base_url(base_url: Any) -> bool:

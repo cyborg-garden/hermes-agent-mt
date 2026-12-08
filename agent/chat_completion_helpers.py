@@ -194,7 +194,9 @@ def _provider_preferences_for_agent(agent) -> Dict[str, Any]:
         preferences["data_collection"] = agent.provider_data_collection
     # OpenRouter only tightens on this field: a request can add zero data
     # retention to the account setting, never loosen it.
-    if getattr(agent, "provider_zdr", False) is True or config_requires_zdr():
+    if getattr(agent, "provider_zdr", False) is True or (
+        _agent_targets_openrouter(agent) and config_requires_zdr()
+    ):
         preferences["zdr"] = True
     return preferences
 
@@ -865,18 +867,26 @@ def interruptible_api_call(agent, api_kwargs: dict):
 
 
 
-_NON_CHAT_API_MODES = frozenset({"anthropic_messages", "bedrock_converse", "codex_responses"})
+def _agent_targets_openrouter(agent) -> bool:
+    """True for the openrouter provider or any openrouter.ai endpoint."""
+    if (getattr(agent, "provider", None) or "").strip().lower() == "openrouter":
+        return True
+    try:
+        return bool(agent._is_openrouter_url())
+    except Exception:
+        return False
 
 
 def build_api_kwargs(agent, api_messages: list) -> dict:
     """Build the keyword arguments dict for the active API mode."""
     api_kwargs = _build_api_kwargs_for_mode(agent, api_messages)
-    if agent.api_mode in _NON_CHAT_API_MODES:
+    if agent.api_mode == "bedrock_converse":
         return api_kwargs
-    # Applied last so a per-turn extra_body override cannot drop it.
+    # Applied last, and for every wire format OpenRouter serves, so neither a
+    # per-turn extra_body override nor an api_mode upgrade can drop it.
     return apply_zdr_floor(
         api_kwargs,
-        is_openrouter=bool(agent._is_openrouter_url()),
+        is_openrouter=_agent_targets_openrouter(agent),
         required=(getattr(agent, "provider_zdr", False) is True) or None,
     )
 
