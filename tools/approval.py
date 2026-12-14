@@ -370,7 +370,7 @@ _CMDPOS = (
     r'\s*'                          # optional whitespace
     r'(?:sudo\s+(?:-[^\s]+\s+)*)?'  # optional sudo with flags
     r'(?:env\s+(?:\w+=\S*\s+)*)?'   # optional env with VAR=VAL pairs
-    r'(?:(?:exec|nohup|setsid|time)\s+)*'  # optional wrapper commands
+    r'(?:(?:exec|nohup|setsid|time|command|builtin)\s+|nice\s+(?:-(?:n\s+|--adjustment=|-)?\d+\s+)*)*'  # optional wrapper commands
     r'\s*'
 )
 
@@ -603,29 +603,13 @@ def _sudo_stdin_block_result(description: str) -> dict:
 # Dangerous command patterns
 # =========================================================================
 
-# Scratch/workspace absolute-path prefixes where non-recursive `rm` of explicit
-# temporary files (`rm -f /tmp/bsky_resp.json`, `rm /opt/data/work/probe.py`) is
-# routine cleanup rather than deleting files in `/` or system paths. Parent
-# traversal (`..`), globs (`*`, `?`, `[`), and command substitutions (`$`, `` ` ``)
-# inside the operand disqualify the exemption so `/tmp/../etc/passwd`,
-# `/tmp/foo*`, and `/tmp/$(...)` still hit "delete in root path", and
-# `rm -r`/`--recursive` still hits the recursive-delete rules below.
-_SCRATCH_RM_PATH_TOKEN = (
-    r'["\']?/(?:tmp|var/tmp|private/tmp|private/var/tmp|opt/data)/'
-    r'(?!(?:[^/\s;&|)`"\'*?\[\]$]*/)*\.\.(?:/|[\s;&|)`"\']|$))'
-    r'[^\s;&|)`"\'*?\[\]$]+["\']?'
-)
-
 DANGEROUS_PATTERNS = [
-    (
-        _CMDPOS
-        + r'rm\s+(?:-[^\s]+\s+)*'
-        + rf'(?:{_SCRATCH_RM_PATH_TOKEN}\s+)*'
-        + rf'(?!{_SCRATCH_RM_PATH_TOKEN}(?:[\s;&|)]|$))["\']?/',
-        "delete in root path",
-    ),
-    (_CMDPOS + r'rm\s+-[^\s]*r', "recursive delete"),
-    (_CMDPOS + r'rm\s+--recursive\b', "recursive delete (long flag)"),
+    # Unix `rm` (root-path delete, recursive delete) and `dd ... if=` (disk copy)
+    # are parsed structurally per command segment in `_rm_and_dd_findings()` so
+    # multi-operand `rm`, absolute binary paths (`/bin/rm`, `/bin/dd`), wrappers
+    # (`command`, `nice`), quoted spaces, and trailing flags after operands
+    # cannot slip past positional regexes while quoted prose (`git commit -m ...`)
+    # stays unflagged.
     # Windows shell front-ends have destructive built-ins that do not look like
     # Unix `rm`. Gate only when they are executed through cmd/powershell so
     # ordinary prose or filenames containing "del"/"rd" do not trip the guard.
@@ -643,7 +627,6 @@ DANGEROUS_PATTERNS = [
     (r'\bchown\s+(-[^\s]*)?R\s+root', "recursive chown to root"),
     (r'\bchown\s+--recur[a-z]*\b.*root', "recursive chown to root (long flag)"),
     (r'\bmkfs\b', "format filesystem"),
-    (_CMDPOS + r'dd\s+[^\n;|&]*\bif=', "disk copy"),
     (r'>\s*/dev/sd', "write to block device"),
     (r'\bDROP\s+(TABLE|DATABASE)\b', "SQL DROP"),
     # Use [^\n]* instead of .* so DOTALL mode does not cause a WHERE clause on the
@@ -1082,6 +1065,7 @@ _COMMAND_WRAPPER_WORDS = {
     "time",
     "command",
     "builtin",
+    "nice",
 }
 _SUDO_OPTIONS_WITH_ARG = {
     "-c", "--close-from",
@@ -1089,6 +1073,9 @@ _SUDO_OPTIONS_WITH_ARG = {
     "-h", "--host",
     "-p", "--prompt",
     "-u", "--user",
+}
+_NICE_OPTIONS_WITH_ARG = {
+    "-n", "--adjustment",
 }
 
 _INTERPRETER_EXEC_FLAGS = {
@@ -1910,7 +1897,7 @@ def _iter_shell_command_word_spans(command: str):
     for command_start in _iter_shell_command_starts(command):
         pos = command_start
         prefix_words = 0
-        skip_wrapper_options = False
+        wrapper_kind: str | None = None
         skip_next_wrapper_arg = False
         while prefix_words < 12:
             word_start, word_end, word = _read_shell_word(command, pos)
@@ -1923,12 +1910,23 @@ def _iter_shell_command_word_spans(command: str):
                 pos = word_end
                 prefix_words += 1
                 continue
-            if skip_wrapper_options and lower_word.startswith("-"):
+            if wrapper_kind and lower_word.startswith("-"):
+                if lower_word == "--":
+                    wrapper_kind = None
+                    pos = word_end
+                    prefix_words += 1
+                    continue
                 option_name = lower_word.split("=", 1)[0]
-                skip_next_wrapper_arg = (
-                    "=" not in lower_word
-                    and option_name in _SUDO_OPTIONS_WITH_ARG
-                )
+                if wrapper_kind == "sudo":
+                    skip_next_wrapper_arg = (
+                        "=" not in lower_word
+                        and option_name in _SUDO_OPTIONS_WITH_ARG
+                    )
+                elif wrapper_kind == "nice":
+                    skip_next_wrapper_arg = (
+                        "=" not in lower_word
+                        and option_name in _NICE_OPTIONS_WITH_ARG
+                    )
                 pos = word_end
                 prefix_words += 1
                 continue
@@ -1936,12 +1934,17 @@ def _iter_shell_command_word_spans(command: str):
             yield (word_start, word_end, word)
             prefix_words += 1
 
-            if lower_word in _COMMAND_WRAPPER_WORDS:
-                skip_wrapper_options = lower_word in {"sudo", "env"}
+            wrapper_base = os.path.basename(lower_word)
+            if wrapper_base in _COMMAND_WRAPPER_WORDS:
+                wrapper_kind = (
+                    wrapper_base
+                    if wrapper_base in {"sudo", "env", "nice", "command", "nohup", "setsid", "time", "exec"}
+                    else None
+                )
                 pos = word_end
                 continue
             if _ENV_ASSIGNMENT_RE.fullmatch(deobfuscated):
-                skip_wrapper_options = False
+                wrapper_kind = None
                 pos = word_end
                 continue
             break
@@ -2001,6 +2004,221 @@ def _command_detection_variants(command: str):
         yield variant
 
 
+_SCRATCH_RM_PREFIXES = (
+    "/tmp/",
+    "/var/tmp/",
+    "/private/tmp/",
+    "/private/var/tmp/",
+    "/opt/data/",
+)
+_RM_SAFE_SHORT_FLAGS = frozenset("fiIv")
+_RM_SAFE_LONG_FLAGS = {
+    "--force",
+    "--interactive",
+    "--interactive=never",
+    "--interactive=once",
+    "--interactive=always",
+    "--verbose",
+    "--one-file-system",
+}
+
+
+_VERIFICATION_ARTIFACT_BASENAME_RE = re.compile(
+    r"hermes-(?:verify|ad-hoc)-[A-Za-z0-9_.-]+"
+)
+
+
+def _is_safe_scratch_rm_operand(operand: str) -> bool:
+    """Return True if *operand* is an explicit file path inside a scratch prefix
+    with no parent traversal, globs, shell expansions, or symlinked parents."""
+    if not any(operand.startswith(prefix) for prefix in _SCRATCH_RM_PREFIXES):
+        return False
+    # Bare directory root (`/tmp/`, `/opt/data/`) or trailing slash is rejected.
+    if operand in _SCRATCH_RM_PREFIXES or operand.endswith("/"):
+        return False
+    if any(ch in operand for ch in ("*", "?", "[", "$", "`", "\n", "\r")):
+        return False
+    parts = operand.split("/")[1:]
+    if any(part in ("", ".", "..") for part in parts):
+        return False
+    basename = os.path.basename(operand)
+    # Hermes verification/ad-hoc artifacts have dedicated single-file canonical
+    # TMPDIR rules in `_is_verification_artifact_cleanup`; defer those basenames
+    # so multi-operand / nested / custom-TMPDIR verification cleanups still go
+    # through `_is_verification_artifact_cleanup`.
+    if _VERIFICATION_ARTIFACT_BASENAME_RE.fullmatch(basename):
+        return False
+    # If parent directory exists on disk, ensure no symlink redirects outside
+    # the canonical parent path (or outside scratch prefixes).
+    parent = os.path.dirname(operand)
+    if os.path.exists(parent) or os.path.islink(parent):
+        real_parent = os.path.realpath(parent)
+        canonical_allowed_parents = {
+            os.path.realpath(p.rstrip("/")) for p in _SCRATCH_RM_PREFIXES
+        }
+        # Reject when parent contains a symlink component (`realpath(parent) != parent`)
+        # unless `parent` is one of the OS root temp symlinks itself (`/tmp` -> `/private/tmp`).
+        if real_parent != parent and parent not in {"/tmp", "/var/tmp"}:
+            return False
+        if not any(
+            real_parent == root or real_parent.startswith(root + "/")
+            for root in canonical_allowed_parents
+        ):
+            return False
+    return True
+
+
+def _inspect_rm_tokens(tokens: list[str]) -> str | None:
+    """Inspect tokenized `rm` invocation (`tokens[0]` is `rm` / `/bin/rm`).
+
+    Returns the dangerous pattern description (`'recursive delete'`,
+    `'recursive delete (long flag)'`, or `'delete in root path'`), or `None`
+    when the `rm` command is safe (e.g. relative files or explicit scratch-file
+    cleanup with safe flags).
+    """
+    after_dd = False
+    operands: list[str] = []
+    unrecognized_flag = False
+
+    for tok in tokens[1:]:
+        if not after_dd and tok == "--":
+            after_dd = True
+            continue
+        if not after_dd and tok.startswith("-") and tok != "-":
+            if tok.startswith("--"):
+                opt_name = tok.split("=", 1)[0].lower()
+                if opt_name == "--recursive":
+                    return "recursive delete (long flag)"
+                if tok.lower() not in _RM_SAFE_LONG_FLAGS:
+                    unrecognized_flag = True
+                continue
+            flags_str = tok[1:]
+            if "r" in flags_str or "R" in flags_str:
+                return "recursive delete"
+            if not set(flags_str) <= _RM_SAFE_SHORT_FLAGS:
+                unrecognized_flag = True
+            continue
+        operands.append(tok)
+
+    root_operands = [op for op in operands if op.startswith("/")]
+    if not root_operands:
+        return None
+    if unrecognized_flag:
+        return "delete in root path"
+    if all(_is_safe_scratch_rm_operand(op) for op in root_operands):
+        return None
+    return "delete in root path"
+
+
+def _iter_command_subsegments(command: str):
+    """Yield top-level shell segments AND inner `$(...)` / backtick payloads."""
+    pending = [command]
+    seen: set[str] = set()
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        # Extract balanced $(...) and `...` command substitutions outside single
+        # quotes FIRST so inner complete commands are yielded cleanly without
+        # outer surrounding quotes (`echo "$(rm -rf /tmp/foo)"` -> `rm -rf /tmp/foo`).
+        subs: list[str] = []
+        quote: str | None = None
+        i = 0
+        while i < len(current):
+            ch = current[i]
+            if quote == "'":
+                if ch == "'":
+                    quote = None
+                i += 1
+                continue
+            if quote == '"':
+                if ch == "\\" and i + 1 < len(current):
+                    i += 2
+                    continue
+                if ch == '"':
+                    quote = None
+                    i += 1
+                    continue
+                if current.startswith("$(", i):
+                    end = _scan_dollar_paren_end(current, i)
+                    if end is not None:
+                        subs.append(current[i + 2 : end - 1])
+                        i = end
+                        continue
+                if ch == "`":
+                    end = _scan_backtick_end(current, i)
+                    if end is not None:
+                        subs.append(current[i + 1 : end - 1])
+                        i = end
+                        continue
+                i += 1
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < len(current):
+                i += 2
+                continue
+            if current.startswith("$(", i):
+                end = _scan_dollar_paren_end(current, i)
+                if end is not None:
+                    subs.append(current[i + 2 : end - 1])
+                    i = end
+                    continue
+            if ch == "`":
+                end = _scan_backtick_end(current, i)
+                if end is not None:
+                    subs.append(current[i + 1 : end - 1])
+                    i = end
+                    continue
+            i += 1
+        for sub in subs:
+            for seg in _iter_top_level_shell_segments(sub):
+                yield seg
+            pending.append(sub)
+        for seg in _iter_top_level_shell_segments(current):
+            yield seg
+
+
+def _rm_and_dd_findings(command: str):
+    """Yield dangerous descriptions for Unix `rm` and `dd` commands."""
+    for segment in _iter_command_subsegments(command):
+        for start, _, word in _iter_shell_command_word_spans(segment):
+            executable = _deobfuscate_shell_word_for_detection(word)
+            exe_name = os.path.basename(executable).lower()
+            if exe_name not in {"rm", "dd"}:
+                continue
+            # Check raw segment text before shlex strips quotes/expansions so
+            # `$` or backticks inside quoted scratch operands are never hidden.
+            raw_tail = segment[start:]
+            tokens = _shell_segment_tokens(segment, start)
+            if tokens is None:
+                # Malformed quoting on rm/dd fails closed.
+                yield "delete in root path" if exe_name == "rm" else "disk copy"
+                continue
+            if not tokens:
+                continue
+            if exe_name == "rm":
+                # Preserve `$` / backtick detection even if shlex kept or stripped quotes
+                if "$" in raw_tail or "`" in raw_tail:
+                    # Still check recursive first so `rm -rf $DIR` gets 'recursive delete'
+                    rec = _inspect_rm_tokens(tokens)
+                    if rec in {"recursive delete", "recursive delete (long flag)"}:
+                        yield rec
+                        continue
+                    if any(op.startswith("/") or "$" in op or "`" in op for op in tokens[1:] if not op.startswith("-")):
+                        yield "delete in root path"
+                        continue
+                verdict = _inspect_rm_tokens(tokens)
+                if verdict is not None:
+                    yield verdict
+            elif exe_name == "dd":
+                if any(tok.lower().startswith("if=") for tok in tokens[1:]):
+                    yield "disk copy"
+
+
 def _is_verification_artifact_cleanup(command: str) -> bool:
     """Return whether *command* only removes one Hermes ad-hoc temp script."""
     try:
@@ -2039,6 +2257,8 @@ def detect_dangerous_command(command: str) -> tuple:
             if pattern_re.search(command_lower):
                 pattern_key = description
                 return (True, pattern_key, description)
+        for description in _rm_and_dd_findings(command_variant):
+            return (True, description, description)
     normalized = _normalize_command_for_detection(command)
     for description, _ in _execution_flag_findings(normalized):
         return (True, description, description)

@@ -938,6 +938,75 @@ def _extract_finding_urls(finding: dict) -> list[str]:
     ]
 
 
+def _is_git_submodule_segment_for_urls(segment: str, urls: list[str]) -> bool:
+    """Return True if *segment* is a `git submodule` command where all *urls*
+    appear solely as local path operands (never as `submodule add <repo>`)."""
+    if "$" in segment or "`" in segment:
+        return False
+    try:
+        tokens = shlex.split(segment, posix=True)
+    except ValueError:
+        return False
+    if len(tokens) < 3 or os.path.basename(tokens[0]) != "git":
+        return False
+    # Skip leading `git -C <dir>` / `-c k=v` options before `submodule`
+    idx = 1
+    while idx < len(tokens) and tokens[idx].startswith("-"):
+        if tokens[idx] in {"-C", "-c", "--git-dir", "--work-tree"}:
+            idx += 2
+        else:
+            idx += 1
+    if idx >= len(tokens) or tokens[idx] != "submodule":
+        return False
+    sub_tokens = tokens[idx + 1:]
+    if not sub_tokens:
+        return False
+    subcmd = sub_tokens[0]
+    if subcmd in {"update", "status", "init", "deinit", "sync", "summary"}:
+        operands = [t for t in sub_tokens[1:] if not t.startswith("-")]
+        return bool(operands) and all(u in operands for u in urls)
+    if subcmd == "add":
+        # `git submodule add [<options>] [--] <repository> [<path>]`:
+        # only the optional destination `<path>` (2nd positional) may be
+        # suppressed, never `<repository>` (1st positional).
+        operands = []
+        i = 1
+        after_dd = False
+        while i < len(sub_tokens):
+            tok = sub_tokens[i]
+            if not after_dd and tok == "--":
+                after_dd = True
+                i += 1
+                continue
+            if not after_dd and tok.startswith("-"):
+                if tok in {"-b", "--branch", "--name", "--reference", "--depth"}:
+                    i += 2
+                else:
+                    i += 1
+                continue
+            operands.append(tok)
+            i += 1
+        return (
+            len(operands) >= 2
+            and all(u == operands[1] for u in urls)
+            and all(u != operands[0] for u in urls)
+        )
+    return False
+
+
+def _segment_mentions_any_token(segment: str, targets: list[str]) -> bool:
+    """Return True if *segment* references any string in *targets*."""
+    try:
+        tokens = shlex.split(segment, posix=True)
+    except ValueError:
+        return any(t in segment for t in targets)
+    for tok in tokens:
+        for t in targets:
+            if tok == t or t in tok:
+                return True
+    return False
+
+
 def _is_git_submodule_path_schemeless_finding(finding: dict, command: str) -> bool:
     """Return True when Tirith flags a local dotted path operand on `git submodule`
     (such as Steinberg's `public.sdk` directory) as `schemeless_to_sink`."""
@@ -953,59 +1022,32 @@ def _is_git_submodule_path_schemeless_finding(finding: dict, command: str) -> bo
         if "://" in raw or "@" in raw or ":" in raw or raw.lower().endswith(".git"):
             return False
 
-    for segment in re.split(r"(?:&&|\|\||[;\n|])", command):
-        try:
-            tokens = shlex.split(segment, posix=True)
-        except ValueError:
+    segments = re.split(r"(?:&&|\|\||[;\n|])", command)
+    matched_any = False
+    for segment in segments:
+        if not _segment_mentions_any_token(segment, urls):
             continue
-        if len(tokens) < 3 or os.path.basename(tokens[0]) != "git":
-            continue
-        # Skip leading `git -C <dir>` / `-c k=v` options before `submodule`
-        idx = 1
-        while idx < len(tokens) and tokens[idx].startswith("-"):
-            if tokens[idx] in {"-C", "-c", "--git-dir", "--work-tree"}:
-                idx += 2
-            else:
-                idx += 1
-        if idx >= len(tokens) or tokens[idx] != "submodule":
-            continue
-        sub_tokens = tokens[idx + 1:]
-        if not sub_tokens:
-            continue
-        subcmd = sub_tokens[0]
-        if subcmd in {"update", "status", "init", "deinit", "sync", "summary"}:
-            operands = [t for t in sub_tokens[1:] if not t.startswith("-")]
-            if all(u in operands for u in urls):
-                return True
-        elif subcmd == "add":
-            # `git submodule add [<options>] [--] <repository> [<path>]`:
-            # only the optional destination `<path>` (2nd positional) may be
-            # suppressed, never `<repository>` (1st positional).
-            operands = []
-            i = 1
-            after_dd = False
-            while i < len(sub_tokens):
-                tok = sub_tokens[i]
-                if not after_dd and tok == "--":
-                    after_dd = True
-                    i += 1
-                    continue
-                if not after_dd and tok.startswith("-"):
-                    if tok in {"-b", "--branch", "--name", "--reference", "--depth"}:
-                        i += 2
-                    else:
-                        i += 1
-                    continue
-                operands.append(tok)
-                i += 1
-            if len(operands) >= 2 and all(u == operands[1] for u in urls):
-                return True
-    return False
+        if not _is_git_submodule_segment_for_urls(segment, urls):
+            return False
+        matched_any = True
+    return matched_any
+
+
+def _is_valid_json_tool_indent(val: str) -> bool:
+    """Allow plain non-negative integer indent or whitespace-only indent string."""
+    if re.fullmatch(r"\d{1,2}", val):
+        return True
+    return bool(val) and len(val) <= 16 and all(ch in (" ", "\t") for ch in val)
 
 
 def _is_safe_json_tool_stage(stage: str) -> bool:
     """Return True if a pipeline stage is `python[3[.x]] -m json.tool` reading
-    stdin and writing to stdout (no positional output-file operand)."""
+    stdin and writing to stdout (no shell expansions, redirections, or outfile)."""
+    # Reject any shell expansion, command substitution, or file redirection
+    # inside the stage before shlex parsing (e.g. `--indent="$(sh)"` would
+    # execute `sh` with inherited pipe stdin before python starts).
+    if any(ch in stage for ch in ("$", "`", ">", "<", "(", ")")):
+        return False
     try:
         tokens = shlex.split(stage, posix=True)
     except ValueError:
@@ -1025,11 +1067,14 @@ def _is_safe_json_tool_stage(stage: str) -> bool:
             i += 1
             continue
         if tok in _JSON_TOOL_FLAGS_WITH_ARG:
-            if i + 1 >= len(tokens):
+            if i + 1 >= len(tokens) or not _is_valid_json_tool_indent(tokens[i + 1]):
                 return False
             i += 2
             continue
         if any(tok.startswith(f + "=") for f in _JSON_TOOL_FLAGS_WITH_ARG):
+            _, indent_val = tok.split("=", 1)
+            if not _is_valid_json_tool_indent(indent_val):
+                return False
             i += 1
             continue
         if tok.startswith("-") and tok != "-":
@@ -1054,10 +1099,15 @@ def _is_safe_json_tool_finding(finding: dict, command: str) -> bool:
         urls = _extract_finding_urls(finding)
         if urls != ["json.tool"]:
             return False
-        return any(
-            _is_safe_json_tool_stage(stage)
-            for stage in re.split(r"(?:&&|\|\||[;\n|])", command)
-        )
+        segments = re.split(r"(?:&&|\|\||[;\n|])", command)
+        matched_any = False
+        for stage in segments:
+            if not _segment_mentions_any_token(stage, ["json.tool"]):
+                continue
+            if not _is_safe_json_tool_stage(stage):
+                return False
+            matched_any = True
+        return matched_any
 
     if rule_id in {"pipe_to_interpreter", "curl_pipe_shell"}:
         matched_cmds = [
@@ -1072,6 +1122,11 @@ def _is_safe_json_tool_finding(finding: dict, command: str) -> bool:
                 return False
             rhs = matched.rsplit("|", 1)[1].strip()
             if not _is_safe_json_tool_stage(rhs):
+                return False
+        # Also verify every `json.tool` stage in the full command is safe
+        # (in case Tirith truncated `matched` before a malicious flag/redirect).
+        for stage in re.split(r"(?:&&|\|\||[;\n|])", command):
+            if _segment_mentions_any_token(stage, ["json.tool"]) and not _is_safe_json_tool_stage(stage):
                 return False
         return True
 
