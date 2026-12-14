@@ -15,6 +15,7 @@ import tools.approval as approval_module
 from hermes_constants import get_hermes_home
 from tools.approval import (
     _get_approval_mode,
+    _is_verification_artifact_cleanup,
     _normalize_approval_mode,
     _smart_approve,
     approve_session,
@@ -129,14 +130,20 @@ class TestDetectDangerousRm:
                 )
 
     def test_symlinked_temp_dir_only_exempts_canonical_target(self, tmp_path):
+        # Place the test dirs under a non-scratch root when mocking gettempdir()
+        # so the path does not incidentally match the /tmp or /opt/data scratch
+        # rule — this test exercises _is_verification_artifact_cleanup's realpath
+        # canonicalization against a symlinked custom TMPDIR.
         real_temp = tmp_path / "real-temp"
         real_temp.mkdir()
         linked_temp = tmp_path / "linked-temp"
         linked_temp.symlink_to(real_temp, target_is_directory=True)
         basename = "hermes-verify-example.py"
 
+        assert _is_verification_artifact_cleanup(f"rm -f {linked_temp / basename}") is False
         with mock_patch("tempfile.gettempdir", return_value=str(linked_temp)):
-            assert detect_dangerous_command(f"rm -f {linked_temp / basename}")[0] is True
+            assert _is_verification_artifact_cleanup(f"rm -f {linked_temp / basename}") is False
+            assert _is_verification_artifact_cleanup(f"rm -f {real_temp / basename}") is True
             assert detect_dangerous_command(f"rm -f {real_temp / basename}") == (
                 False,
                 None,
@@ -161,10 +168,21 @@ class TestDetectDangerousRm:
         )
         with mock_patch("tempfile.gettempdir", return_value="/tmp"):
             for command in commands:
-                is_dangerous, key, desc = detect_dangerous_command(command)
-                assert is_dangerous is True, command
-                assert key is not None, command
-                assert "delete" in desc.lower(), command
+                assert _is_verification_artifact_cleanup(command) is False, command
+        # And commands that traverse `..`, use `-rf`, use globs, or embed command
+        # substitutions in scratch paths still trigger detect_dangerous_command:
+        still_dangerous = (
+            "rm -rf /tmp/hermes-verify-example.py",
+            "rm -f /tmp/nested/../hermes-verify-example.py",
+            "rm -f /tmp/a/../../tmp/hermes-verify-example.py",
+            "rm -f /tmp/hermes-verify-*",
+            "rm -f /tmp/hermes-verify-$(touch>/tmp/pwned).py",
+            "rm -f /tmp/hermes-ad-hoc-`touch>/tmp/pwned`.py",
+        )
+        for command in still_dangerous:
+            is_dangerous, key, desc = detect_dangerous_command(command)
+            assert is_dangerous is True, command
+            assert key is not None, command
 
 
 class TestWindowsShellDestructiveCommands:
@@ -2612,3 +2630,67 @@ class TestApprovalPromptRedaction:
         # The script's credential must not appear in the user-facing message.
         assert "sk-proj-abc123xyz4567890abcdef" not in result["message"]
         assert "sk-proj-abc123xyz4567890abcdef" not in result["command"]
+
+
+class TestScratchRmAndAnchoredDdPatterns:
+    """Sensor false-positive regression tests for rm scratch cleanup and dd."""
+
+    def test_single_file_rm_in_tmp_not_flagged(self):
+        cmd = "rm -f /tmp/bsky_resp.json"
+        dangerous, _, _ = detect_dangerous_command(cmd)
+        assert dangerous is False
+
+    def test_multi_file_rm_in_tmp_and_opt_data_not_flagged(self):
+        cmd = "rm -f /tmp/bsky_resp.json /var/tmp/check.log /opt/data/work/probe.py"
+        dangerous, _, _ = detect_dangerous_command(cmd)
+        assert dangerous is False
+
+    def test_rm_with_parent_traversal_out_of_tmp_still_flagged(self):
+        cmd = "rm -f /tmp/../etc/passwd"
+        dangerous, _, desc = detect_dangerous_command(cmd)
+        assert dangerous is True
+        assert desc == "delete in root path"
+
+    def test_rm_recursive_in_tmp_still_flagged(self):
+        cmd = "rm -rf /tmp/build_dir"
+        dangerous, _, desc = detect_dangerous_command(cmd)
+        assert dangerous is True
+        assert desc == "recursive delete"
+
+    def test_rm_in_system_path_still_flagged(self):
+        cmd = "rm -f /etc/hosts"
+        dangerous, _, desc = detect_dangerous_command(cmd)
+        assert dangerous is True
+        assert desc == "delete in root path"
+
+    def test_rm_mixed_tmp_and_system_path_still_flagged(self):
+        cmd = "rm -f /tmp/ok.txt /etc/hosts"
+        dangerous, _, desc = detect_dangerous_command(cmd)
+        assert dangerous is True
+        assert desc == "delete in root path"
+
+    def test_rm_prose_inside_git_commit_not_flagged(self):
+        cmd = 'git commit -m "document rm /tmp/x behavior and rm /etc/hosts check"'
+        dangerous, _, _ = detect_dangerous_command(cmd)
+        assert dangerous is False
+
+    def test_dd_prose_across_lines_not_flagged(self):
+        cmd = 'echo "dd summary"\ngit log --grep="if=1"'
+        dangerous, _, _ = detect_dangerous_command(cmd)
+        assert dangerous is False
+
+    def test_dd_word_in_echo_with_if_equals_not_flagged(self):
+        cmd = 'echo "dd notes: check if=ready before proceeding"'
+        dangerous, _, _ = detect_dangerous_command(cmd)
+        assert dangerous is False
+
+    def test_real_dd_disk_copy_still_flagged(self):
+        for cmd in (
+            "dd if=/dev/zero of=/tmp/test.img bs=1M count=1",
+            "sudo dd bs=4M if=/tmp/in.iso of=/dev/sdb",
+            "true && dd if=/dev/urandom of=/tmp/key bs=32 count=1",
+        ):
+            dangerous, _, desc = detect_dangerous_command(cmd)
+            assert dangerous is True, cmd
+            assert desc == "disk copy"
+

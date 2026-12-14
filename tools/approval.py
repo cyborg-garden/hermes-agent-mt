@@ -603,10 +603,29 @@ def _sudo_stdin_block_result(description: str) -> dict:
 # Dangerous command patterns
 # =========================================================================
 
+# Scratch/workspace absolute-path prefixes where non-recursive `rm` of explicit
+# temporary files (`rm -f /tmp/bsky_resp.json`, `rm /opt/data/work/probe.py`) is
+# routine cleanup rather than deleting files in `/` or system paths. Parent
+# traversal (`..`), globs (`*`, `?`, `[`), and command substitutions (`$`, `` ` ``)
+# inside the operand disqualify the exemption so `/tmp/../etc/passwd`,
+# `/tmp/foo*`, and `/tmp/$(...)` still hit "delete in root path", and
+# `rm -r`/`--recursive` still hits the recursive-delete rules below.
+_SCRATCH_RM_PATH_TOKEN = (
+    r'["\']?/(?:tmp|var/tmp|private/tmp|private/var/tmp|opt/data)/'
+    r'(?!(?:[^/\s;&|)`"\'*?\[\]$]*/)*\.\.(?:/|[\s;&|)`"\']|$))'
+    r'[^\s;&|)`"\'*?\[\]$]+["\']?'
+)
+
 DANGEROUS_PATTERNS = [
-    (r'\brm\s+(-[^\s]*\s+)*/', "delete in root path"),
-    (r'\brm\s+-[^\s]*r', "recursive delete"),
-    (r'\brm\s+--recursive\b', "recursive delete (long flag)"),
+    (
+        _CMDPOS
+        + r'rm\s+(?:-[^\s]+\s+)*'
+        + rf'(?:{_SCRATCH_RM_PATH_TOKEN}\s+)*'
+        + rf'(?!{_SCRATCH_RM_PATH_TOKEN}(?:[\s;&|)]|$))["\']?/',
+        "delete in root path",
+    ),
+    (_CMDPOS + r'rm\s+-[^\s]*r', "recursive delete"),
+    (_CMDPOS + r'rm\s+--recursive\b', "recursive delete (long flag)"),
     # Windows shell front-ends have destructive built-ins that do not look like
     # Unix `rm`. Gate only when they are executed through cmd/powershell so
     # ordinary prose or filenames containing "del"/"rd" do not trip the guard.
@@ -624,7 +643,7 @@ DANGEROUS_PATTERNS = [
     (r'\bchown\s+(-[^\s]*)?R\s+root', "recursive chown to root"),
     (r'\bchown\s+--recur[a-z]*\b.*root', "recursive chown to root (long flag)"),
     (r'\bmkfs\b', "format filesystem"),
-    (r'\bdd\s+.*if=', "disk copy"),
+    (_CMDPOS + r'dd\s+[^\n;|&]*\bif=', "disk copy"),
     (r'>\s*/dev/sd', "write to block device"),
     (r'\bDROP\s+(TABLE|DATABASE)\b', "SQL DROP"),
     # Use [^\n]* instead of .* so DOTALL mode does not cause a WHERE clause on the
@@ -849,10 +868,14 @@ for _pattern, _description in DANGEROUS_PATTERNS:
     _PATTERN_KEY_ALIASES.setdefault(_canonical_key, set()).update({_canonical_key, _legacy_key})
     _PATTERN_KEY_ALIASES.setdefault(_legacy_key, set()).update({_legacy_key, _canonical_key})
 
-# Preserve approvals stored under the removed interpreter regex rules.
+# Preserve approvals stored under the removed or rewritten regex rules.
 _REMOVED_PATTERN_KEY_ALIASES = {
     "script execution via -e/-c flag": "(python[23]?|perl|ruby|node)\\s+-[ec]\\s+",
     "script execution via heredoc": "(python[23]?|perl|ruby|node)\\s+<<",
+    "delete in root path": "rm\\s+(-[^\\s]*\\s+)*/",
+    "recursive delete": "rm\\s+-[^\\s]*r",
+    "recursive delete (long flag)": "rm\\s+--recursive",
+    "disk copy": "dd\\s+.*if=",
 }
 for _canonical_key, _legacy_key in _REMOVED_PATTERN_KEY_ALIASES.items():
     _PATTERN_KEY_ALIASES.setdefault(_canonical_key, set()).update(

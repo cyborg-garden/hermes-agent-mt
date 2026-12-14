@@ -25,6 +25,8 @@ import json
 import logging
 import os
 import platform
+import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -839,13 +841,27 @@ def check_command_security(command: str) -> dict:
         elif action == "warn":
             summary = "security warning detected (details unavailable)"
 
-    # Suppress warn verdicts that consist solely of a lookalike_tld finding for
-    # the .app TLD.  .app is a legitimate gTLD used by many production services
-    # and the "can be confused with file extensions" heuristic generates false
-    # positives for normal API calls.  Any other finding (including other
-    # lookalike_tld entries for non-.app TLDs) preserves the warn action.
-    if action == "warn" and findings:
-        non_suppressible = [f for f in findings if not _is_app_tld_finding(f)]
+    # Suppress verdicts that consist SOLELY of known benign Tirith false positives:
+    # 1. On warn (exit 2): lookalike_tld for .app / .dev / .run (legitimate
+    #    production gTLDs, never suppressed on block/exit 1 homograph verdicts),
+    #    and schemeless_to_sink for local dotted submodule directory paths on
+    #    `git submodule` commands (e.g. `public.sdk`).
+    # 2. On block or warn: stdlib `| python[3] -m json.tool` pretty-printing
+    #    (pure JSON parser to stdout with no positional output-file operand),
+    #    which Tirith misclassifies as both pipe-to-interpreter and a schemeless
+    #    `.tool` URL.
+    # Any non-suppressible finding preserves the original verdict and full
+    # findings list unchanged.
+    if action in {"warn", "block"} and findings:
+        def _is_suppressible(f: dict) -> bool:
+            if action == "warn" and (
+                _is_app_tld_finding(f)
+                or _is_git_submodule_path_schemeless_finding(f, command)
+            ):
+                return True
+            return _is_safe_json_tool_finding(f, command)
+
+        non_suppressible = [f for f in findings if not _is_suppressible(f)]
         if not non_suppressible:
             action = "allow"
             findings = []
@@ -854,18 +870,209 @@ def check_command_security(command: str) -> dict:
     return {"action": action, "findings": findings, "summary": summary}
 
 
-def _is_app_tld_finding(finding: dict) -> bool:
-    """Return True if this finding is a lookalike_tld warning for the .app TLD only.
+_BENIGN_LOOKALIKE_TLDS = (".app", ".dev", ".run")
 
-    Checks the rule_id and inspects common value/detail field names that
-    Tirith may use to carry the TLD string.
+_JSON_TOOL_FLAGS_NO_ARG = {
+    "--sort-keys",
+    "--no-ensure-ascii",
+    "--json-lines",
+    "--compact",
+    "-h",
+    "--help",
+}
+_JSON_TOOL_FLAGS_WITH_ARG = {"--indent"}
+
+
+def _is_app_tld_finding(finding: dict) -> bool:
+    """Return True if this finding is a lookalike_tld warning for .app/.dev/.run.
+
+    Checks the rule_id and inspects explicit TLD metadata or the hostname of
+    matched URLs, so paths like ``https://payload.zip/foo.dev`` still warn.
     """
     if not isinstance(finding, dict):
         return False
     if finding.get("rule_id") != "lookalike_tld":
         return False
-    for field in ("value", "tld", "detail", "description", "message"):
+    for field in ("value", "tld", "detail"):
         val = finding.get(field)
-        if val is not None and ".app" in str(val).lower():
-            return True
+        if val is not None:
+            low = str(val).lower().strip()
+            if low in _BENIGN_LOOKALIKE_TLDS:
+                return True
+    for field in ("description", "message"):
+        val = finding.get(field)
+        if val is not None:
+            low = str(val).lower()
+            for tld in _BENIGN_LOOKALIKE_TLDS:
+                # Match standalone TLD mentions like "TLD .app", "'.dev' TLD",
+                # or "uses .run", without matching URL paths like "/foo.dev".
+                if re.search(rf"(?:^|[\s'\"(]){re.escape(tld)}(?:[^a-z0-9/]|$)", low):
+                    return True
+    evidence = finding.get("evidence")
+    if isinstance(evidence, list):
+        raw_urls = [
+            str(ev.get("raw", "")).lower().strip()
+            for ev in evidence
+            if isinstance(ev, dict) and ev.get("raw")
+        ]
+        if raw_urls:
+            def _host_has_benign_tld(raw: str) -> bool:
+                after_scheme = raw.split("://", 1)[-1]
+                host_port = after_scheme.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+                host = host_port.rsplit("@", 1)[-1].split(":", 1)[0].rstrip(".")
+                return any(host.endswith(tld) for tld in _BENIGN_LOOKALIKE_TLDS)
+
+            if all(_host_has_benign_tld(u) for u in raw_urls):
+                return True
+    return False
+
+
+def _extract_finding_urls(finding: dict) -> list[str]:
+    ev = finding.get("evidence")
+    if not isinstance(ev, list):
+        return []
+    return [
+        str(item.get("raw", ""))
+        for item in ev
+        if isinstance(item, dict) and item.get("type") == "url" and item.get("raw")
+    ]
+
+
+def _is_git_submodule_path_schemeless_finding(finding: dict, command: str) -> bool:
+    """Return True when Tirith flags a local dotted path operand on `git submodule`
+    (such as Steinberg's `public.sdk` directory) as `schemeless_to_sink`."""
+    if not isinstance(finding, dict) or finding.get("rule_id") != "schemeless_to_sink":
+        return False
+    urls = _extract_finding_urls(finding)
+    if not urls:
+        return False
+
+    # Every flagged raw token must look like a local relative path (no scheme,
+    # host:port, user@, or `.git` remote suffix).
+    for raw in urls:
+        if "://" in raw or "@" in raw or ":" in raw or raw.lower().endswith(".git"):
+            return False
+
+    for segment in re.split(r"(?:&&|\|\||[;\n|])", command):
+        try:
+            tokens = shlex.split(segment, posix=True)
+        except ValueError:
+            continue
+        if len(tokens) < 3 or os.path.basename(tokens[0]) != "git":
+            continue
+        # Skip leading `git -C <dir>` / `-c k=v` options before `submodule`
+        idx = 1
+        while idx < len(tokens) and tokens[idx].startswith("-"):
+            if tokens[idx] in {"-C", "-c", "--git-dir", "--work-tree"}:
+                idx += 2
+            else:
+                idx += 1
+        if idx >= len(tokens) or tokens[idx] != "submodule":
+            continue
+        sub_tokens = tokens[idx + 1:]
+        if not sub_tokens:
+            continue
+        subcmd = sub_tokens[0]
+        if subcmd in {"update", "status", "init", "deinit", "sync", "summary"}:
+            operands = [t for t in sub_tokens[1:] if not t.startswith("-")]
+            if all(u in operands for u in urls):
+                return True
+        elif subcmd == "add":
+            # `git submodule add [<options>] [--] <repository> [<path>]`:
+            # only the optional destination `<path>` (2nd positional) may be
+            # suppressed, never `<repository>` (1st positional).
+            operands = []
+            i = 1
+            after_dd = False
+            while i < len(sub_tokens):
+                tok = sub_tokens[i]
+                if not after_dd and tok == "--":
+                    after_dd = True
+                    i += 1
+                    continue
+                if not after_dd and tok.startswith("-"):
+                    if tok in {"-b", "--branch", "--name", "--reference", "--depth"}:
+                        i += 2
+                    else:
+                        i += 1
+                    continue
+                operands.append(tok)
+                i += 1
+            if len(operands) >= 2 and all(u == operands[1] for u in urls):
+                return True
+    return False
+
+
+def _is_safe_json_tool_stage(stage: str) -> bool:
+    """Return True if a pipeline stage is `python[3[.x]] -m json.tool` reading
+    stdin and writing to stdout (no positional output-file operand)."""
+    try:
+        tokens = shlex.split(stage, posix=True)
+    except ValueError:
+        return False
+    if len(tokens) < 3:
+        return False
+    exe = os.path.basename(tokens[0])
+    if not re.fullmatch(r"python(?:3(?:\.\d+)?)?", exe):
+        return False
+    if tokens[1] != "-m" or tokens[2] != "json.tool":
+        return False
+    i = 3
+    positionals: list[str] = []
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in _JSON_TOOL_FLAGS_NO_ARG:
+            i += 1
+            continue
+        if tok in _JSON_TOOL_FLAGS_WITH_ARG:
+            if i + 1 >= len(tokens):
+                return False
+            i += 2
+            continue
+        if any(tok.startswith(f + "=") for f in _JSON_TOOL_FLAGS_WITH_ARG):
+            i += 1
+            continue
+        if tok.startswith("-") and tok != "-":
+            return False
+        positionals.append(tok)
+        i += 1
+    # Allow at most stdin (`-`) as the input positional; reject any outfile arg.
+    return positionals in ([], ["-"])
+
+
+def _is_safe_json_tool_finding(finding: dict, command: str) -> bool:
+    """Return True when Tirith's pipe-to-interpreter or schemeless-URL finding
+    was triggered solely by piping into `python -m json.tool`."""
+    if not isinstance(finding, dict):
+        return False
+    rule_id = finding.get("rule_id")
+    ev = finding.get("evidence")
+    if not isinstance(ev, list) or not ev:
+        return False
+
+    if rule_id == "schemeless_to_sink":
+        urls = _extract_finding_urls(finding)
+        if urls != ["json.tool"]:
+            return False
+        return any(
+            _is_safe_json_tool_stage(stage)
+            for stage in re.split(r"(?:&&|\|\||[;\n|])", command)
+        )
+
+    if rule_id in {"pipe_to_interpreter", "curl_pipe_shell"}:
+        matched_cmds = [
+            str(item.get("matched", ""))
+            for item in ev
+            if isinstance(item, dict) and item.get("type") == "command_pattern"
+        ]
+        if not matched_cmds:
+            return False
+        for matched in matched_cmds:
+            if "|" not in matched:
+                return False
+            rhs = matched.rsplit("|", 1)[1].strip()
+            if not _is_safe_json_tool_stage(rhs):
+                return False
+        return True
+
     return False
