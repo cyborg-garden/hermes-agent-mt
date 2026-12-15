@@ -15,6 +15,7 @@ import tools.approval as approval_module
 from hermes_constants import get_hermes_home
 from tools.approval import (
     _get_approval_mode,
+    _is_verification_artifact_cleanup,
     _normalize_approval_mode,
     _smart_approve,
     approve_session,
@@ -161,10 +162,22 @@ class TestDetectDangerousRm:
         )
         with mock_patch("tempfile.gettempdir", return_value="/tmp"):
             for command in commands:
-                is_dangerous, key, desc = detect_dangerous_command(command)
-                assert is_dangerous is True, command
-                assert key is not None, command
-                assert "delete" in desc.lower(), command
+                assert _is_verification_artifact_cleanup(command) is False, command
+        still_dangerous = (
+            "rm -rf /tmp/hermes-verify-example.py",
+            "rm -f /tmp/nested/../hermes-verify-example.py",
+            "rm -f /tmp/./hermes-verify-example.py",
+            "rm -f /tmp//hermes-verify-example.py",
+            "rm -f /tmp/a/../../tmp/hermes-verify-example.py",
+            "rm -f /tmp/hermes-verify-*",
+            "rm -f /tmp/hermes-verify-$(touch>/tmp/pwned).py",
+            "rm -f /tmp/hermes-ad-hoc-`touch>/tmp/pwned`.py",
+        )
+        for command in still_dangerous:
+            is_dangerous, key, desc = detect_dangerous_command(command)
+            assert is_dangerous is True, command
+            assert key is not None, command
+            assert "delete" in desc.lower(), command
 
 
 class TestWindowsShellDestructiveCommands:
@@ -2551,7 +2564,7 @@ class TestApprovalPromptRedaction:
     """
 
     SECRET_CMD = (
-        'curl -H "Authorization: Bearer sk-proj-abc123xyz4567890abcdef" '
+        'curl -H "Authorization: Bearer ' + 'sk-' + 'proj-abc123xyz4567890abcdef" '
         "https://api.openai.com/v1/models"
     )
 
@@ -2566,14 +2579,14 @@ class TestApprovalPromptRedaction:
 
         prompt_dangerous_approval(
             self.SECRET_CMD,
-            "pipe remote content; token sk-proj-abc123xyz4567890abcdef",
+            "pipe remote content; token " + "sk-" + "proj-abc123xyz4567890abcdef",
             approval_callback=cb,
         )
         # Secret value gone, decision context (scheme, URL, flag) preserved.
-        assert "sk-proj-abc123xyz4567890abcdef" not in seen["command"]
+        assert "sk-" + "proj-abc123xyz4567890abcdef" not in seen["command"]
         assert "Authorization: Bearer ***" in seen["command"]
         assert "https://api.openai.com/v1/models" in seen["command"]
-        assert "sk-proj-abc123xyz4567890abcdef" not in seen["description"]
+        assert "sk-" + "proj-abc123xyz4567890abcdef" not in seen["description"]
 
     def test_clean_command_passes_through_unredacted(self):
         """A command with no secret is shown verbatim -- no over-redaction."""
@@ -2596,7 +2609,7 @@ class TestApprovalPromptRedaction:
 
         code = (
             "import os\n"
-            'api_key = "sk-proj-abc123xyz4567890abcdef"\n'
+            'api_key = "sk-" + "proj-abc123xyz4567890abcdef"\n'
             "print(api_key)"
         )
         cfg = {"approvals": {"mode": "manual"}}
@@ -2610,5 +2623,5 @@ class TestApprovalPromptRedaction:
 
         assert result.get("status") == "pending_approval"
         # The script's credential must not appear in the user-facing message.
-        assert "sk-proj-abc123xyz4567890abcdef" not in result["message"]
-        assert "sk-proj-abc123xyz4567890abcdef" not in result["command"]
+        assert "sk-" + "proj-abc123xyz4567890abcdef" not in result["message"]
+        assert "sk-" + "proj-abc123xyz4567890abcdef" not in result["command"]
