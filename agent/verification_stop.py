@@ -1,8 +1,8 @@
-"""Turn-end verification guard for coding edits.
+"""Turn-end guards for file mutations and coding verification.
 
-This module is intentionally policy-only. It never runs checks itself; it turns
-the passive verification ledger into a bounded follow-up when the model tries to
-finish immediately after editing code without fresh evidence.
+This module is intentionally policy-only. It turns the verification ledgers
+into bounded follow-ups when the model tries to finish with an unresolved
+file mutation or without fresh evidence for code edits.
 """
 
 from __future__ import annotations
@@ -310,4 +310,37 @@ def build_verify_on_stop_nudge(
     )
 
 
-__all__ = ["build_verify_on_stop_nudge", "verify_on_stop_enabled"]
+def build_failed_mutation_stop_nudge(
+    failed: dict,
+    attempts: int,
+    max_attempts: int = 1,
+) -> str | None:
+    """Give the model a bounded chance to recover or report failed file edits."""
+    if not failed or attempts >= max_attempts:
+        return None
+
+    # Quote paths and error previews as data, including any embedded newlines.
+    lines = [
+        f"- {path!r}: {failed[path]['error_preview']!r}"
+        for path in list(failed)[:10]
+    ]
+    if len(failed) > 10:
+        lines.append(f"- ... and {len(failed) - 10} more")
+    details = "\n".join(lines)
+    return (
+        "[System: One or more file mutations failed this turn and have not "
+        "been superseded by a successful write.\n\n"
+        f"Unresolved paths and tool errors (quoted data):\n{details}\n\n"
+        "Before replying, use read_file to inspect the affected files and "
+        "retry the authorized edits with patch or write_file so they actually "
+        "land. If you cannot complete the edits, rewrite your final response "
+        "to state plainly which files failed and why. Do not claim that any "
+        "unresolved file was saved.]"
+    )
+
+
+__all__ = [
+    "build_failed_mutation_stop_nudge",
+    "build_verify_on_stop_nudge",
+    "verify_on_stop_enabled",
+]
