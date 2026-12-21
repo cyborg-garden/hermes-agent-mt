@@ -26,6 +26,7 @@ import time
 from pathlib import Path
 
 from agent.memory_manager import sanitize_context
+from agent.message_sanitization import _is_ephemeral_scaffolding
 from agent.observed_context import OBSERVED_GROUP_CONTEXT_HEADER, without_observed_block
 from agent.vision_history import correct_stored_vision_row, snippet_of_corrected_row
 from hermes_constants import get_hermes_home
@@ -4321,6 +4322,10 @@ class SessionDB:
         inserted = 0
         tool_calls_total = 0
         for msg in messages:
+            # Rewrites can receive live agent history, including private
+            # stop-loop pairs that are intentionally absent from the log.
+            if _is_ephemeral_scaffolding(msg):
+                continue
             role = msg.get("role", "unknown")
             tool_calls = msg.get("tool_calls")
             message_timestamp = now_ts

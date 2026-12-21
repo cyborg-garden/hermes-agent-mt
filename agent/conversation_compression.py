@@ -38,6 +38,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
+from agent.message_sanitization import _is_ephemeral_scaffolding
 from agent.model_metadata import estimate_request_tokens_rough
 from agent.observed_context import without_observed_block
 
@@ -763,20 +764,32 @@ def compress_context(
             except Exception as _rel_err:
                 logger.debug("compression lock release failed: %s", _rel_err)
 
+    # Completed retry scaffolding is only useful to the live stop loop. Keep
+    # a pending tail for the model's next attempt, but exclude earlier pairs
+    # from both the summary and the preserved context during compaction.
+    pending_tail = len(messages)
+    while pending_tail and _is_ephemeral_scaffolding(messages[pending_tail - 1]):
+        pending_tail -= 1
+    compression_messages = messages
+    if any(_is_ephemeral_scaffolding(msg) for msg in messages[:pending_tail]):
+        compression_messages = [
+            msg for msg in messages[:pending_tail] if not _is_ephemeral_scaffolding(msg)
+        ] + messages[pending_tail:]
+
     # Notify external memory provider before compression discards context
     if agent._memory_manager:
         try:
-            agent._memory_manager.on_pre_compress(messages)
+            agent._memory_manager.on_pre_compress(compression_messages)
         except Exception:
             pass
 
     try:
-        compressed = agent.context_compressor.compress(messages, current_tokens=approx_tokens, focus_topic=focus_topic, force=force)
+        compressed = agent.context_compressor.compress(compression_messages, current_tokens=approx_tokens, focus_topic=focus_topic, force=force)
     except TypeError:
         # Plugin context engine with strict signature that doesn't accept
         # focus_topic / force — fall back to calling without them.
         try:
-            compressed = agent.context_compressor.compress(messages, current_tokens=approx_tokens)
+            compressed = agent.context_compressor.compress(compression_messages, current_tokens=approx_tokens)
         except BaseException:
             _release_lock()
             raise
@@ -822,7 +835,7 @@ def compress_context(
     # A compressor that returns the exact input object made no structural
     # progress. Do not rotate/rewrite the session or arm post-compression
     # deferral in that case; its own anti-thrash counter records the no-op.
-    if compressed is messages:
+    if compressed is compression_messages:
         logger.info(
             "Compression made no progress (session=%s) — skipping boundary rewrite.",
             agent.session_id or "none",
@@ -863,7 +876,7 @@ def compress_context(
         todo_snapshot = agent._todo_store.format_for_injection()
         if todo_snapshot:
             compressed.append({"role": "user", "content": todo_snapshot})
-        _ensure_compressed_has_user_turn(messages, compressed)
+        _ensure_compressed_has_user_turn(compression_messages, compressed)
         _rows_to_store, _current_turn_idx = _settle_current_turn_row(agent, messages, compressed)
 
         agent._invalidate_system_prompt()
@@ -876,7 +889,7 @@ def compress_context(
                 # transcript is rewritten (runs in BOTH modes — the logical
                 # conversation's pre-compaction turns are about to be summarized
                 # away regardless of whether the id rotates).
-                agent.commit_memory_session(messages)
+                agent.commit_memory_session(compression_messages)
 
                 if in_place:
                     # ── In-place compaction: keep the same session_id ──────────

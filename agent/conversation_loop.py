@@ -1539,6 +1539,19 @@ def run_conversation(
                     if isinstance(getattr(agent, "client", None), Mock):
                         _use_streaming = False
 
+                # A text candidate may be withheld by the failed-mutation
+                # stop guard, or need the verifier footer on final delivery.
+                # Collect the complete reply while failures are unresolved
+                # so a stream consumer cannot publish the candidate early.
+                # Normal streaming resumes as soon as the edit lands.
+                if (
+                    _use_streaming
+                    and agent._has_stream_consumers()
+                    and getattr(agent, "_turn_failed_file_mutations", None)
+                    and agent._file_mutation_verifier_enabled()
+                ):
+                    _use_streaming = False
+
                 def _perform_api_call(next_api_kwargs):
                     if agent.api_mode == "codex_responses":
                         next_api_kwargs = agent._get_transport().preflight_kwargs(

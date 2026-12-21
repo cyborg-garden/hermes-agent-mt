@@ -21,6 +21,27 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+# Internal recovery messages are transient model context. All transcript
+# writers, including whole-transcript rewrites, must exclude them to avoid
+# replaying premature assistant answers or internal user nudges on resume.
+_EPHEMERAL_SCAFFOLDING_FLAGS = (
+    "_empty_recovery_synthetic",
+    "_empty_terminal_sentinel",
+    "_thinking_prefill",
+    "_verification_stop_synthetic",
+    "_pre_verify_synthetic",
+    "_failed_mutation_stop_synthetic",
+    "_kanban_stop_synthetic",
+)
+
+
+def _is_ephemeral_scaffolding(msg: Any) -> bool:
+    """Return whether a message is internal, non-durable retry context."""
+    return isinstance(msg, dict) and any(
+        msg.get(flag) for flag in _EPHEMERAL_SCAFFOLDING_FLAGS
+    )
+
+
 # Lone surrogate code points are invalid in UTF-8 and crash json.dumps
 # inside the OpenAI SDK.  Used by every surrogate-sanitization helper
 # below as well as by run_agent and the CLI for paste-from-clipboard

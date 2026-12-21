@@ -20,6 +20,8 @@ from datetime import datetime, timedelta
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Any
 
+from agent.message_sanitization import _is_ephemeral_scaffolding
+
 logger = logging.getLogger(__name__)
 
 
@@ -2530,7 +2532,7 @@ class SessionStore:
                      _flush_messages_to_session_db(), preventing the
                      duplicate-write bug (#860).
         """
-        if not self._db or skip_db:
+        if not self._db or skip_db or _is_ephemeral_scaffolding(message):
             return
         with self._transcript_retry_lock:
             pending = self._dirty_transcripts.setdefault(session_id, [])

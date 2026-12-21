@@ -82,7 +82,7 @@ def _failed_patch(draft):
     )
 
 
-def _run(agent, *responses):
+def _run(agent, *responses, stream=False):
     requests = []
     answers = iter(responses)
 
@@ -91,6 +91,15 @@ def _run(agent, *responses):
         return next(answers)
 
     agent._interruptible_api_call = model_call
+    if stream:
+        def streaming_call(api_kwargs, **_kwargs):
+            response = model_call(api_kwargs)
+            content = response.choices[0].message.content
+            if content:
+                agent._fire_stream_delta(content)
+            return response
+
+        agent._interruptible_streaming_api_call = streaming_call
     with patch("hermes_cli.plugins.invoke_hook", return_value=[]):
         result = agent.run_conversation("Update the draft")
     return result, requests
@@ -175,6 +184,107 @@ def test_nudge_allowance_resets_on_next_turn(agent, draft):
         assert result["final_response"].startswith("The edit failed.")
 
 
+@pytest.mark.parametrize("recover", [False, True])
+def test_streaming_does_not_preview_withheld_response(agent, draft, recover):
+    streamed = []
+    agent.stream_delta_callback = streamed.append
+    responses = [_failed_patch(draft), _response("Premature done.")]
+    if recover:
+        responses.extend([
+            _tool_response("write_file", "call_write", path=str(draft), content="updated\n"),
+            _response("The draft is now saved."),
+        ])
+    else:
+        responses.append(_response("The edit failed."))
+
+    result, _ = _run(agent, *responses, stream=True)
+    visible = "".join(delta for delta in streamed if isinstance(delta, str))
+    assert "Premature done." not in visible
+    if recover:
+        assert "The draft is now saved." in visible
+        assert result["final_response"] == "The draft is now saved."
+    else:
+        # The gateway receives the complete final reply, including the footer,
+        # through its normal delivery path rather than a partial stream.
+        assert not visible
+        assert result["final_response"].startswith("The edit failed.")
+        assert "File-mutation verifier" in result["final_response"]
+
+
+def test_in_place_compaction_cannot_persist_the_synthetic_pair(agent, draft):
+    result, _ = _run(
+        agent, _failed_patch(draft), _response("Premature done."), _response("The edit failed.")
+    )
+    pair = _synthetic_pair(result)
+    compressed_inputs = []
+
+    def compact(messages, **_kwargs):
+        compressed_inputs.extend(messages)
+        # Keep the tail verbatim, as a real compactor may do.
+        return [{"role": "user", "content": "Summary"}, *messages[1:]]
+
+    agent.context_compressor.compress = compact
+    agent.compression_in_place = True
+    agent._compression_feasibility_checked = True
+    agent.context_compressor.compression_count = 1
+    agent._compress_context(result["messages"], "stable test prompt")
+
+    assert agent._last_compaction_in_place
+    stored = agent._session_db.get_messages(agent.session_id, include_inactive=True)
+    for message in pair:
+        assert message["content"] not in [m.get("content") for m in compressed_inputs]
+        assert message["content"] not in [m.get("content") for m in stored]
+
+
+def test_compaction_keeps_pending_nudge_for_model_but_not_database(agent, draft):
+    result, _ = _run(
+        agent, _failed_patch(draft), _response("Premature done."), _response("The edit failed.")
+    )
+    pair = _synthetic_pair(result)
+    # Simulate an overflow on the request carrying the still-pending nudge.
+    pending = result["messages"][:-1]
+    agent.context_compressor.compress = lambda messages, **_kw: [
+        {"role": "user", "content": "Summary"}, *messages[1:]
+    ]
+    agent.compression_in_place = True
+    agent._compression_feasibility_checked = True
+    agent.context_compressor.compression_count = 1
+
+    live, _ = agent._compress_context(pending, "stable test prompt")
+
+    assert agent._last_compaction_in_place
+    assert live[-2:] == pair
+    stored = agent._session_db.get_messages(agent.session_id, include_inactive=True)
+    for message in pair:
+        assert message["content"] not in [m.get("content") for m in stored]
+
+
+def test_transcript_rewrites_and_gateway_fallback_drop_scaffolding(agent, draft, tmp_path):
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionStore
+
+    result, _ = _run(
+        agent, _failed_patch(draft), _response("Premature done."), _response("The edit failed.")
+    )
+    pair = _synthetic_pair(result)
+    agent._session_db.replace_messages(agent.session_id, result["messages"])
+    rewritten = agent._session_db.get_messages(agent.session_id)
+
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    try:
+        store._db.create_session("gateway-test", "discord")
+        for message in result["messages"]:
+            store.append_to_transcript("gateway-test", message)
+        gateway_rows = store._db.get_messages("gateway-test")
+    finally:
+        store._db.close()
+
+    for messages in (rewritten, gateway_rows):
+        contents = [message.get("content") for message in messages]
+        assert "The edit failed." in contents
+        assert all(message["content"] not in contents for message in pair)
+
+
 def test_success_before_stop_needs_no_nudge(agent, draft):
     result, requests = _run(
         agent,
@@ -188,13 +298,19 @@ def test_success_before_stop_needs_no_nudge(agent, draft):
     assert agent._failed_mutation_stop_nudges == 0
 
 
-def test_disabled_verifier_skips_nudge_and_footer(agent, draft, monkeypatch):
+@pytest.mark.parametrize("stream", [False, True])
+def test_disabled_verifier_skips_nudge_and_footer(agent, draft, monkeypatch, stream):
     monkeypatch.setenv("HERMES_FILE_MUTATION_VERIFIER", "0")
-    result, requests = _run(agent, _failed_patch(draft), _response("Done."))
+    streamed = []
+    if stream:
+        agent.stream_delta_callback = streamed.append
+    result, requests = _run(agent, _failed_patch(draft), _response("Done."), stream=stream)
     assert len(requests) == 2
     assert result["final_response"] == "Done."
     assert str(draft) in agent._turn_failed_file_mutations
     assert agent._failed_mutation_stop_nudges == 0
+    if stream:
+        assert "Done." in "".join(delta for delta in streamed if isinstance(delta, str))
 
 
 def test_budget_exhaustion_preserves_response_with_footer(agent, draft):
