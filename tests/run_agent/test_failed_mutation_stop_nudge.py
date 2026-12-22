@@ -88,7 +88,10 @@ def _run(agent, *responses, stream=False):
 
     def model_call(api_kwargs):
         requests.append(copy.deepcopy(api_kwargs["messages"]))
-        return next(answers)
+        answer = next(answers)
+        if isinstance(answer, InterruptedError):
+            raise answer
+        return answer
 
     agent._interruptible_api_call = model_call
     if stream:
@@ -182,6 +185,29 @@ def test_nudge_allowance_resets_on_next_turn(agent, draft):
         assert len(requests) == 3
         assert agent._failed_mutation_stop_nudges == 1
         assert result["final_response"].startswith("The edit failed.")
+
+
+def test_interrupt_during_pending_nudge_closes_durable_tool_sequence(agent, draft):
+    result, requests = _run(
+        agent, _failed_patch(draft), _response("Premature done."), InterruptedError()
+    )
+    assert len(requests) == 3
+    assert result["interrupted"] is True
+    assert agent._failed_mutation_stop_nudges == 1
+
+    snapshot = json.loads(
+        (agent.logs_dir / f"session_{agent.session_id}.json").read_text(encoding="utf-8")
+    )
+    for messages in (
+        result["messages"],
+        agent._session_db.get_messages(agent.session_id),
+        snapshot["messages"],
+    ):
+        assert [m["role"] for m in messages if m["role"] != "system"] == [
+            "user", "assistant", "tool", "assistant"
+        ]
+        assert "interrupted" in messages[-1]["content"].lower()
+        assert "Premature done." not in [m.get("content") for m in messages]
 
 
 @pytest.mark.parametrize("recover", [False, True])
