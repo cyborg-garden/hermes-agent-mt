@@ -1539,6 +1539,19 @@ def run_conversation(
                     if isinstance(getattr(agent, "client", None), Mock):
                         _use_streaming = False
 
+                # A text candidate may be withheld by the failed-mutation
+                # stop guard, or need the verifier footer on final delivery.
+                # Collect the complete reply while failures are unresolved
+                # so a stream consumer cannot publish the candidate early.
+                # Normal streaming resumes as soon as the edit lands.
+                if (
+                    _use_streaming
+                    and agent._has_stream_consumers()
+                    and getattr(agent, "_turn_failed_file_mutations", None)
+                    and agent._file_mutation_verifier_enabled()
+                ):
+                    _use_streaming = False
+
                 def _perform_api_call(next_api_kwargs):
                     if agent.api_mode == "codex_responses":
                         next_api_kwargs = agent._get_transport().preflight_kwargs(
@@ -5643,6 +5656,46 @@ def run_conversation(
                     )
                 ):
                     messages.pop()
+
+                # Failed writes need a chance to recover even on messaging
+                # surfaces and for prose, where code verification can be off.
+                try:
+                    from agent.verification_stop import build_failed_mutation_stop_nudge
+
+                    _failed_mutations = getattr(agent, "_turn_failed_file_mutations", {})
+                    _failed_mutation_attempt = getattr(agent, "_failed_mutation_stop_nudges", 0)
+                    _failed_mutation_nudge = None
+                    if (
+                        _failed_mutations
+                        and _failed_mutation_attempt == 0
+                        and agent._file_mutation_verifier_enabled()
+                    ):
+                        _failed_mutation_nudge = build_failed_mutation_stop_nudge(
+                            _failed_mutations, _failed_mutation_attempt,
+                        )
+                except Exception:
+                    logger.debug("failed mutation stop-loop check failed", exc_info=True)
+                    _failed_mutation_nudge = None
+
+                if _failed_mutation_nudge:
+                    agent._failed_mutation_stop_nudges = _failed_mutation_attempt + 1
+                    final_msg["finish_reason"] = "failed_mutation_retry_required"
+                    final_msg["_failed_mutation_stop_synthetic"] = True
+                    # Preserve model-side alternation without emitting or
+                    # persisting the attempted final response and nudge.
+                    messages.append(final_msg)
+                    messages.append({
+                        "role": "user",
+                        "content": _failed_mutation_nudge,
+                        "_failed_mutation_stop_synthetic": True,
+                    })
+                    agent._session_messages = messages
+                    logger.debug("failed mutation stop-loop nudge issued")
+                    # The existing continuation-budget fallback and mutation
+                    # verifier footer handle exhaustion before a newer answer.
+                    _pending_verification_response = final_response
+                    final_response = None
+                    continue
 
                 try:
                     from agent.verification_stop import (

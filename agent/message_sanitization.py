@@ -21,6 +21,27 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+# Internal recovery messages are transient model context. All transcript
+# writers, including whole-transcript rewrites, must exclude them to avoid
+# replaying premature assistant answers or internal user nudges on resume.
+_EPHEMERAL_SCAFFOLDING_FLAGS = (
+    "_empty_recovery_synthetic",
+    "_empty_terminal_sentinel",
+    "_thinking_prefill",
+    "_verification_stop_synthetic",
+    "_pre_verify_synthetic",
+    "_failed_mutation_stop_synthetic",
+    "_kanban_stop_synthetic",
+)
+
+
+def _is_ephemeral_scaffolding(msg: Any) -> bool:
+    """Return whether a message is internal, non-durable retry context."""
+    return isinstance(msg, dict) and any(
+        msg.get(flag) for flag in _EPHEMERAL_SCAFFOLDING_FLAGS
+    )
+
+
 # Lone surrogate code points are invalid in UTF-8 and crash json.dumps
 # inside the OpenAI SDK.  Used by every surrogate-sanitization helper
 # below as well as by run_agent and the CLI for paste-from-clipboard
@@ -298,11 +319,23 @@ def close_interrupted_tool_sequence(messages: list, final_response: Any = None) 
 
     Mutates ``messages`` in place. Returns True if a closing turn was appended.
     """
-    if not messages:
+    # A stop may interrupt the model while a failed-mutation retry pair is
+    # pending. Those rows will be stripped from the durable transcript, so
+    # look past them to find the actual tool tail needing closure. The empty
+    # recovery path continues to own its own tool-tail rewind.
+    tail = len(messages)
+    while (
+        tail
+        and isinstance(messages[tail - 1], dict)
+        and messages[tail - 1].get("_failed_mutation_stop_synthetic")
+    ):
+        tail -= 1
+    if not tail:
         return False
-    last = messages[-1]
+    last = messages[tail - 1]
     if not isinstance(last, dict) or last.get("role") != "tool":
         return False
+    del messages[tail:]
     text = final_response if isinstance(final_response, str) else ""
     messages.append({
         "role": "assistant",
