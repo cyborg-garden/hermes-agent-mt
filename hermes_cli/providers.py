@@ -377,6 +377,14 @@ ALIASES: Dict[str, str] = {
 # Built dynamically from models.dev + overlays.  Fallback for providers
 # not in the catalog.
 
+# The direct API takes its live name from models.dev. Use the brand here
+# for the static picker and the distinct subscription route's label.
+XAI_DISPLAY_NAME = "SpaceXSI"
+XAI_OAUTH_DISPLAY_NAME = f"{XAI_DISPLAY_NAME} Grok OAuth (SuperGrok / Premium+)"
+
+# Catalog-backed names to use when metadata is unavailable.
+_LABEL_FALLBACKS = {"xai": XAI_DISPLAY_NAME}
+
 _LABEL_OVERRIDES: Dict[str, str] = {
     "moa": "Mixture of Agents",
     "nous": "Nous Portal",
@@ -391,7 +399,7 @@ _LABEL_OVERRIDES: Dict[str, str] = {
     "local": "Local endpoint",
     "bedrock": "AWS Bedrock",
     "ollama-cloud": "Ollama Cloud",
-    "xai-oauth": "xAI Grok OAuth (SuperGrok / Premium+)",
+    "xai-oauth": XAI_OAUTH_DISPLAY_NAME,
 }
 
 
@@ -471,10 +479,10 @@ def get_provider(name: str) -> Optional[ProviderDef]:
         )
 
     if overlay is not None:
-        # Hermes-only provider (not in models.dev)
+        # Hermes-only provider or catalog unavailable.
         return ProviderDef(
             id=canonical,
-            name=_LABEL_OVERRIDES.get(canonical, canonical),
+            name=_LABEL_OVERRIDES.get(canonical, _LABEL_FALLBACKS.get(canonical, canonical)),
             transport=overlay.transport,
             api_key_env_vars=overlay.extra_env_vars,
             base_url=overlay.base_url_override,
